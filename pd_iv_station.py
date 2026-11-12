@@ -1158,6 +1158,7 @@ class App(tk.Tk):
         if self.busy:
             messagebox.showwarning("측정 중", "이전 측정이 아직 끝나지 않았습니다.")
             return
+        self._save_last_used()   # 측정을 시작한 설정값을 다음 실행 때 복원하도록 저장
         self.busy = True
         self._busy_what = what
         self._abort_evt.clear()
@@ -1517,7 +1518,7 @@ class App(tk.Tk):
         frame = ttk.Frame(self.nb, padding=10)
         self.nb.add(frame, text="2. 측정 설정")
 
-        p = self.presets_cfg["presets"][self.presets_cfg["active_preset"]]
+        p = self._initial_measure_settings()
 
         def sweep_block(parent, title, key, row0):
             ttk.Label(parent, text=title, font=("", 9, "bold")).grid(
@@ -1701,6 +1702,35 @@ class App(tk.Tk):
             "range_A": range_A,
             "range_dark_same": self.range_dark_same_var.get(),
         }
+
+    def _initial_measure_settings(self):
+        """탭 2 입력칸의 시작값: 마지막으로 쓴 값(last_used)이 있으면 그것, 없거나
+        일부 키가 빠졌으면 활성 프리셋(없으면 코드 기본값)으로 메운다."""
+        base = self.presets_cfg["presets"].get(self.presets_cfg["active_preset"])
+        if base is None:
+            base = DEFAULT_STATION_PRESETS["presets"]["default"]
+        lu = self.presets_cfg.get("last_used")
+        if not isinstance(lu, dict):
+            return base
+        merged = dict(base)
+        for k, v in lu.items():
+            if k not in base:
+                continue
+            if isinstance(v, dict) and isinstance(base[k], dict):
+                merged[k] = {**base[k], **v}
+            else:
+                merged[k] = v
+        return merged
+
+    def _save_last_used(self):
+        """현재 탭 2 값을 station_presets.json의 last_used에 자동 저장한다.
+        측정 시작 때와 창을 닫을 때 호출 — 입력칸이 비어 있는 등 값을 못 읽는
+        상태면 조용히 건너뛴다(저장 실패가 측정을 막으면 안 된다)."""
+        try:
+            self.presets_cfg["last_used"] = self._collect_measure_settings()
+            save_json(STATION_PRESETS_FILE, self.presets_cfg)
+        except Exception:  # noqa: BLE001
+            pass
 
     def save_preset(self):
         name = self.presets_cfg["active_preset"]
@@ -2886,6 +2916,7 @@ class App(tk.Tk):
 
         측정 중이거나 광원이 켜진 채로 창만 닫으면 LED가 계속 켜져 있거나
         장비가 어중간한 상태로 남을 수 있어서, 한 번 물어보고 정리 후 닫는다."""
+        self._save_last_used()
         pending = []
         if self.busy:
             pending.append("• 측정이 아직 진행 중입니다")
