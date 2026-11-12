@@ -33,7 +33,10 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 IP = b"192.168.0.200"
 PORT = 2105
 DLL_NAME = "KXCIclient.dll"
-BUF_SIZE = 4096
+# DLL은 응답 버퍼 길이를 받지 않는다. 스윕이 길어지면 'DO' 응답(점당 약 15~20바이트,
+# 최대 4096점)이 4096바이트를 넘어 버퍼 밖을 덮어써 프로그램이 예외 없이 즉시
+# 종료된다. 최대 점수 기준으로 넉넉히 잡는다.
+BUF_SIZE = 262144
 
 STATION_CONFIG_FILE = "station_config.json"
 STATION_PRESETS_FILE = "station_presets.json"
@@ -2496,7 +2499,8 @@ class App(tk.Tk):
         # 경우) — 그럴 땐 축이 정의되게 기본 범위로 대체하고, 0인 점은 숨기지
         # 않고 축 맨 아래에 붙여서 그린다(완전히 사라지면 "그래프가 안 보인다"
         # 는 오해를 산다).
-        nonzero_absi = [abs(i) for t in traces for v, i, *_ in t["data"] if i != 0]
+        nonzero_absi = [abs(i) for t in traces for v, i, *_ in t["data"]
+                        if i != 0 and math.isfinite(i)]
         if nonzero_absi:
             logmin = math.floor(math.log10(min(nonzero_absi)))
             logmax = math.ceil(math.log10(max(nonzero_absi)))
