@@ -1771,6 +1771,13 @@ class App(tk.Tk):
             top, text="Dark 0→+1V 측정",
             command=lambda: self._run_worker(self._measure_dark, "pos", what="Dark 0→+1V"))
         ).grid(row=0, column=6, padx=3)
+        # 광전류와 같은 방식(−1→+1V 한 번에, 탭2 '광전류' 스윕 설정 그대로)으로 재는
+        # Dark. 반반 Dark와 한 번에 잰 광전류는 스윕 방향이 달라 빼기에 오프셋이
+        # 생길 수 있어서 광전류와 동일 조건의 Dark를 따로 재는 용도다.
+        self._register_busy_widget(ttk.Button(
+            top, text="Dark 한번에 (광전류 조건)",
+            command=lambda: self._run_worker(self._measure_dark, "same", what="Dark 한번에"))
+        ).grid(row=0, column=7, padx=3)
         # 지금 측정 중인지 항상 보이게 (측정 중에는 조작 버튼이 잠긴다)
         # 진행 문구("경과 s / 예상 N점")가 길어서 같은 줄에 두면 오른쪽 버튼에 가려지거나
         # 잘리므로, 버튼 줄 아래에 한 줄을 통째로 써서 전체 문구가 항상 보이게 한다.
@@ -1780,7 +1787,7 @@ class App(tk.Tk):
         # 측정 중에만 활성화되는 중단 버튼 (busy 위젯으로 등록하면 안 된다 —
         # 측정 중에 잠겨버려서 정작 눌러야 할 때 못 누른다)
         self.abort_btn = ttk.Button(top, text="■ 측정 중단", command=self.abort_measurement)
-        self.abort_btn.grid(row=0, column=7, padx=(14, 2))
+        self.abort_btn.grid(row=0, column=8, padx=(14, 2))
         self.abort_btn.state(["disabled"])
         self._busy_lbl_bg = self.busy_lbl.cget("background")
 
@@ -2626,9 +2633,10 @@ class App(tk.Tk):
         chans = self._collect_smu_channels()
         sweep_ch = self._sweep_channel(chans)
         ms = self._collect_measure_settings()
-        key = "dark_neg" if which == "neg" else "dark_pos"
+        key = {"neg": "dark_neg", "pos": "dark_pos", "same": "photo"}[which]
         d = ms[key]
-        range_A = ms["range_A"] if ms["range_dark_same"] else None
+        # 광전류와 같은 조건이 목적이므로 "same"은 Range도 항상 광전류와 동일하게 쓴다.
+        range_A = ms["range_A"] if (ms["range_dark_same"] or which == "same") else None
         label = "Dark"
         self.log(f"[측정] Dark {d['start']}V→{d['stop']}V ...")
         data = self._do_sweep(sweep_ch, chans, ms, d["start"], d["stop"], d["step"],
