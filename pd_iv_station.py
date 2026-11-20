@@ -497,7 +497,19 @@ class Keithley4200:
         """진행 중인 측정을 장비 쪽에서 중단시킨다 (매뉴얼 5.5절: ME6 = 중단)."""
         self._w("MD")
         self._w("ME6")
+        # ME6 직후에는 장비가 아직 스윕을 정리하는 중일 수 있다. 바로 BC만 보내면
+        # 중단 전까지 쌓인 점이 버퍼에 남은 채 다음 측정이 이어붙는다. Busy 비트가
+        # 내려갈 때까지(최대 10초) 기다린 뒤 버퍼를 지운다.
+        t0 = time.time()
+        while not self.dry and time.time() - t0 < 10.0:
+            if not (self.spoll() & BIT_BUSY):
+                break
+            time.sleep(0.2)
+        else:
+            if not self.dry:
+                self.log("    ⚠ 중단 후 10초가 지나도 장비가 Busy 상태입니다 — 장비 화면 확인 필요")
         self._w("BC")   # 중단하면서 남은 버퍼/Data Ready 비트도 정리
+        self._w("BC")   # 정리 중 새로 세워진 비트가 있을 수 있어 한 번 더
 
     def fetch(self, name):
         return self._fetch(name)
@@ -2627,6 +2639,16 @@ class App(tk.Tk):
         v_pairs = self.smu.fetch_with_status(sweep_ch["vname"])
         i_pairs = self.smu.fetch_with_status(sweep_ch["iname"])
         n = min(len(v_pairs), len(i_pairs))
+        # 이전(중단된) 측정의 점이 버퍼 앞쪽에 남아 있으면 수신 점수가 예상보다
+        # 많아진다. 새 측정은 항상 버퍼 끝에 쌓이므로 마지막 expected점만 쓴다.
+        if expected and n > expected:
+            stale = n - expected
+            self.log(f"    ⚠ 수신 점수({n})가 예상({expected})보다 {stale}점 많습니다 — "
+                    "이전 측정(중단됐거나 남은 데이터)이 버퍼에 남은 것으로 보고 "
+                    f"앞의 {stale}점을 버리고 마지막 {expected}점만 사용합니다")
+            v_pairs = v_pairs[stale:n]
+            i_pairs = i_pairs[stale:n]
+            n = expected
         # 실제로 얼마나 걸렸는지 항상 남긴다 — "너무 빨리 지나간다" 같은 의심을
         # 감이 아니라 숫자로 확인할 수 있어야 한다.
         per_pt = (elapsed / n * 1000) if n else 0.0
@@ -2636,6 +2658,10 @@ class App(tk.Tk):
             self.log(f"    ⚠ 수신 점수({n})가 설정값에서 계산한 점수({expected})와 다릅니다 "
                     "— 스윕이 끝나기 전에 읽었을 가능성")
         data = [(v_pairs[k][0], i_pairs[k][0], i_pairs[k][1]) for k in range(n)]
+        # 첫 점 전압이 설정한 시작 전압과 다르면 다른 측정의 데이터가 섞였을 수 있다.
+        if data and abs(data[0][0] - start) > max(abs(step), 1e-3) * 1.5:
+            self.log(f"    ⚠ 첫 점 전압({data[0][0]:g} V)이 시작 전압({start:g} V)과 다릅니다 — "
+                    "다른 측정의 데이터가 섞였을 수 있으니 이 트레이스를 확인하세요")
         # 전류가 '정확히' 전부 0이면 물리적 측정 결과로 보기 어렵다. 실제
         # 개방회로라도 미세한 누설/노이즈가 섞여 완전한 0이 되긴 힘들다.
         if n and all(i == 0.0 for _, i, _ in data):
