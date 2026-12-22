@@ -387,7 +387,12 @@ class Keithley4200:
         """channels: [{ch,enabled,vname,iname,mode,func}, ...] (최대 8개, ch=1~8).
         mode: 1=전압원 2=전류원 3=Common   func: 1=VAR1 2=VAR2 3=Constant 4=VAR1'
         Common(3)이면 func도 반드시 3이어야 한다(매뉴얼 규칙 — 호출자가 보장)."""
-        self._w("DE")
+        # 이전 동작에서 남은 Syntax Error 비트를 먼저 읽어 치운다. 안 그러면 멀쩡한
+        # 첫 채널 정의(CH1)가 실패한 것처럼 로그에 찍힌다(2026-12-22 실기 로그:
+        # 같은 CH1 명령이 한 번은 Syntax Error, 바로 다음 측정에서는 정상).
+        if not self.dry and (self.spoll() & BIT_SYNTAX_ERR):
+            self.log("    · 이전 명령에서 남은 Syntax Error 표시를 정리했습니다 (이번 측정과 무관)")
+        self._w_checked("DE")
         for c in channels:
             if not c.get("enabled"):
                 self._w(f"CH{c['ch']}")  # 아무것도 안 붙이면 해당 채널 꺼짐
@@ -464,19 +469,22 @@ class Keithley4200:
         """RI(즉시 고정)를 우선 시도하고, Syntax Error 비트가 뜨면 RG(하한만 지정)로
         자동 폴백한다.
 
-        ⚠ **컴플라이언스는 고정 레인지보다 클 수 없다.** 예전 기본값이
+        ⚠ **컴플라이언스는 고정 레인지의 105%까지만 가능하다**
+        (COMPLIANCE_OVERRANGE, 탭2 자동 보정과 같은 기준). 예전 기본값이
         Range 10uA + 컴플라이언스 1mA(100배)라 모순된 조합이었고, 이것이
         RI Syntax Error의 원인으로 보인다(장비가 RI를 지원하지 않아서가
         아니라). 실제 KITE 측정 파일도 Range 100uA / 컴플라이언스 11uA로
         레인지 안쪽 값을 쓴다."""
-        if compliance_A > range_A:
-            self.log(f"    ⚠ 컴플라이언스({compliance_A:g}A)가 Range I({range_A:g}A)보다 큽니다 "
-                    "— RI는 이 조합을 거부합니다. 탭2에서 컴플라이언스를 Range 이하로 "
-                    "낮추세요(그대로 진행하면 RG 폴백으로 오토레인징이 됩니다).")
+        cap = max_compliance_for(range_A)
+        if compliance_A > cap * (1 + 1e-9):
+            self.log(f"    ⚠ 컴플라이언스({compliance_A:g}A)가 Range I({range_A:g}A)의 상한 "
+                    f"{cap:g}A(105%)를 넘습니다 — RI가 거부될 수 있습니다. 탭2에서 "
+                    "컴플라이언스를 낮추거나 Range를 올리세요(거부되면 RG 폴백으로 "
+                    "오토레인징이 됩니다).")
         self._w(f"RI{ch},{range_A:g},{compliance_A:g}")
         if not self.dry and (self.spoll() & BIT_SYNTAX_ERR):
             self.log(f"    ⚠ RI{ch} Syntax Error — RG{ch}로 폴백 "
-                    "(컴플라이언스 > Range 조합이면 이게 원인)")
+                    "(컴플라이언스가 Range의 105%를 넘으면 이게 원인)")
             self._w("BC")  # 에러/버퍼 비트 클리어
             self._w(f"RG{ch},{range_A:g}")
 
@@ -993,8 +1001,9 @@ HELP_TEXT = """\
     으로 나오면 이 줄에 무엇이 찍혔는지가 원인 파악의 핵심 단서다.
   - "N개 포인트 상태코드가 'N'이 아님": 컴플라이언스/오버플로가 의심되는
     점이 있다는 뜻. CSV/엑셀의 Status 열에서 정확히 몇 번째 점인지 볼 수 있다.
-  - 로그 창과 위쪽 탭 영역 사이의 경계선을 마우스로 드래그하면 로그 창
-    높이를 원하는 대로 조절할 수 있다.
+  - 탭 3(측정 실행)에서는 로그가 그래프 오른쪽에 보인다. 칸 사이 경계선을
+    좌우로 드래그하면 폭이 조절된다. 다른 탭에서는 창 아래쪽에 보이고,
+    경계선을 위아래로 드래그하면 높이가 조절된다.
 
 
 5. 문제가 생기면
@@ -1083,8 +1092,9 @@ class App(tk.Tk):
         try:
             while True:
                 msg = self.q.get_nowait()
-                self.log_text.insert("end", msg + "\n")
-                self.log_text.see("end")
+                for box in (self.log_text, self.run_log_text):
+                    box.insert("end", msg + "\n")
+                    box.see("end")
         except queue.Empty:
             pass
         self._drain_after_id = self.after(150, self._drain_queue)
@@ -1238,6 +1248,8 @@ class App(tk.Tk):
         self._build_tab_it()
         paned.add(self.nb, weight=6)   # 그래프가 세로로 눌리지 않게 탭 쪽에 더 배분
 
+        # 탭 3에서는 로그가 그래프 오른쪽 칸(run_log_text)에 있으므로 이 하단 로그를
+        # 숨겨 세로 공간을 그래프에 준다. 다른 탭에서는 그대로 하단에 보인다.
         bottom = ttk.Frame(paned, padding=6)
         ttk.Label(bottom, text="로그 (경계선을 위아래로 드래그하면 높이 조절)").pack(anchor="w")
         log_box = ttk.Frame(bottom)
@@ -1248,6 +1260,18 @@ class App(tk.Tk):
         log_scroll.pack(side="right", fill="y")
         self.log_text.pack(side="left", fill="both", expand=True)
         paned.add(bottom, weight=1)
+        self._log_paned, self._log_bottom = paned, bottom
+        self.nb.bind("<<NotebookTabChanged>>", self._place_log)
+
+    def _place_log(self, _event=None):
+        """탭 3이면 하단 로그를 숨기고, 다른 탭이면 다시 보인다."""
+        on_run = self.nb.select() == str(self._run_tab)
+        shown = str(self._log_bottom) in self._log_paned.panes()
+        if on_run and shown:
+            self._log_paned.forget(self._log_bottom)
+        elif not on_run and not shown:
+            self._log_paned.add(self._log_bottom, weight=1)
+            self.log_text.see("end")
 
     # ---------- 연결 ----------
     # ⚠ 아래 두 핸들러는 `except Exception`이 아니라 `except BaseException`을
@@ -1790,6 +1814,7 @@ class App(tk.Tk):
     def _build_tab_run(self):
         frame = ttk.Frame(self.nb, padding=10)
         self.nb.add(frame, text="3. 측정 실행")
+        self._run_tab = frame
 
         top = ttk.Frame(frame)
         top.pack(fill="x")
@@ -1978,7 +2003,7 @@ class App(tk.Tk):
         # 기본 크기도 10:8(가로가 긴 형태)로 맞춘다. 창을 늘리거나 구분선을
         # 옮겨도 실제 작도 영역은 _redraw_plot에서 다시 10:8로 맞춘다.
         _sc = self.theme.get("scale", 1.0)
-        self.plot_canvas = tk.Canvas(plot_frame, width=int(560 * _sc), height=int(448 * _sc),
+        self.plot_canvas = tk.Canvas(plot_frame, width=int(440 * _sc), height=int(352 * _sc),
                                      background="white",
                                      highlightthickness=1, highlightbackground="#ccc")
         self.plot_canvas.pack(fill="both", expand=True)
@@ -1988,6 +2013,17 @@ class App(tk.Tk):
         # (사용자가 구분선을 드래그하면 그 위치가 우선)
         mid.add(list_frame, weight=1)
         mid.add(plot_frame, weight=3)
+
+        # 로그는 그래프 오른쪽에 세로로 길게 둔다 (예전 하단 배치는 노트북 화면에서
+        # 한두 줄만 보였다). 긴 문장은 칸 폭에 맞춰 줄바꿈한다.
+        log_frame = ttk.LabelFrame(mid, text="로그 (왼쪽 선을 드래그해 폭 조절)", padding=4)
+        run_scroll = ttk.Scrollbar(log_frame, orient="vertical")
+        self.run_log_text = tk.Text(log_frame, width=36, height=5, wrap="word",
+                                    yscrollcommand=run_scroll.set)
+        run_scroll.config(command=self.run_log_text.yview)
+        run_scroll.pack(side="right", fill="y")
+        self.run_log_text.pack(side="left", fill="both", expand=True)
+        mid.add(log_frame, weight=2)
 
     def _wl_key(self):
         """콤보박스에는 '8: 940 nm'처럼 브래킷 코드 번호를 붙여 보여주지만,
