@@ -661,6 +661,7 @@ def save_csv(path, header, rows):
 
 IT_RANGE_AUTO = "자동 (2초 미리 재기)"
 IT_AUTO_RANGE_MIN_A = 1e-7   # 프리앰프가 없어도 되는 최저 Range
+IT_EVENT_HEAD = ["Elapsed (s)", "Segment", "LED (%)", "Preset"]
 IT_MAX_READS = 4096          # KXCI NR 명령 상한
 IT_COLORS = ["#000000", "#D00000", "#0050D0", "#008000", "#A000A0",
              "#008080", "#806000", "#6A5ACD"]
@@ -685,7 +686,7 @@ class ITSession:
                "csv_path": base + ".csv", "events_path": base + "_events.csv"}
         t_head = "Time (s)" if info["time_source"] == "instrument" else "Time (s, estimated)"
         save_csv(rec["csv_path"], [t_head, "Current (A)", "Status"], data)
-        save_csv(rec["events_path"], ["Elapsed (s)", "Segment"], events)
+        save_csv(rec["events_path"], IT_EVENT_HEAD, events)
         self.traces.append(rec)
         self._save_meta()
         return rec
@@ -710,16 +711,18 @@ class ITSession:
         wb = Workbook()
         ws = wb.active
         ws.title = "Summary"
-        ws.append(["Sheet", "Label", "Range I", "Bias (V)", "Interval (s)", "Time source"])
+        ws.append(["Sheet", "Label", "Range I", "Bias (V)", "Interval (s)", "Time source",
+                   "Wavelength", "OD", "Presets"])
         for k, t in enumerate(self.traces, 1):
             i = t["info"]
             ws.append([f"IT{k}", t["label"], t["range_i_str"], i["bias_V"],
-                       i["interval_s"], i["time_source"]])
+                       i["interval_s"], i["time_source"], i.get("wavelength", ""), i.get("od", ""),
+                       ", ".join(f"{q['label']} ({q['percent']}%)" for q in i.get("presets", []))])
             s = wb.create_sheet(f"IT{k}")
-            s.append(["Time (s)", "Current (A)", "Status", None, "Elapsed (s)", "Segment"])
+            s.append(["Time (s)", "Current (A)", "Status", None, *IT_EVENT_HEAD])
             for r, d in enumerate(t["data"]):
-                e = t["events"][r] if r < len(t["events"]) else (None, None)
-                s.append([d[0], d[1], d[2], None, e[0], e[1]])
+                e = t["events"][r] if r < len(t["events"]) else (None,) * 4
+                s.append([d[0], d[1], d[2], None, *e])
         stamp = datetime.now().strftime("%y%m%d_%H%M%S")
         path = os.path.join(out_dir, f"({safe_filename(sample_name or self.sample_name)})"
                                      f"_IT_{stamp}.xlsx")
@@ -1114,6 +1117,7 @@ class App(tk.Tk):
         self.it_session = None   # ITSession (탭 4)
         self._it_live = None     # I-T 측정 중 실시간으로 그릴 점
         self._it_live_total = 0.0
+        self._it_dt = {}         # 측정 조건별 실제 점 간격(초)
         # Dry-run 상태를 껐다 켰다 했는데 앱을 재시작하면 기본값(True)으로
         # 되돌아가서 "분명 껐는데 왜 로그가 dry-run 형태로 나오지" 하고 혼란을
         # 겪을 수 있다 — station_config.json에 저장해 재시작해도 유지되게 함.
@@ -2961,7 +2965,7 @@ class App(tk.Tk):
             od = self.it_od_var.get().strip() or DEFAULT_OD
             ps = sorted(self.led_presets.get(wl, {}).get(od, []), key=lambda p: p["percent"])
             if ps:
-                txt = (f"사용할 세기(낮은 순): {', '.join(str(p['percent']) + '%' for p in ps)}"
+                txt = (f"사용할 세기(낮은 순): {', '.join(p['label'] + ' (' + str(p['percent']) + '%)' for p in ps)}"
                        f"  →  꺼짐 {len(ps) + 1}번, 켜짐 {len(ps)}번")
             else:
                 txt = (f"⚠ {PRETTY_LABEL[wl]} · {od}에 등록된 세기 프리셋이 없습니다. "
@@ -3280,13 +3284,23 @@ class App(tk.Tk):
             else:
                 timeline = [(None, "dark", p["dark_s"])]
                 for q in p["presets"]:
-                    timeline.append((q["percent"], f"{q['percent']}%", p["light_s"]))
+                    timeline.append((q["percent"], f"{q['label']} ({q['percent']}%)", p["light_s"]))
                     timeline.append((None, "dark", p["dark_s"]))
                 label = f"{PRETTY_LABEL[p['wl']]} {p['od']} {p['bias']:g}V"
             total_s = sum(d for _, _, d in timeline)
             self.log(f"[I-T] {label}: 총 {total_s:g}s, Range {format_range_i(range_A)}")
+            dt = self._it_real_interval(p, range_A)
+            # 구간별 광원 세기: 등록한 프리셋 이름과 %를 함께 남긴다
+            marks = [("", 0)] if p["dark_only"] else [("", 0)] + [
+                m for q in p["presets"] for m in ((q["label"], q["percent"]), ("", 0))]
             data, events, source = self._it_acquire(p, total_s, p["interval"], range_A,
-                                                    timeline, led_ch, p["live"])
+                                                    timeline, led_ch, p["live"], real_dt=dt)
+            if len(data) > 1:
+                self._it_dt[self._it_dt_key(p, range_A)] = (
+                    (data[-1][0] - data[0][0]) / (len(data) - 1))
+                # 여유분으로 잰 점은 버리고 설정한 시간까지만 남긴다
+                start = data[0][0]
+                data = [d for d in data if d[0] - start <= total_s + dt / 2]
         finally:
             self._it_live = None
             if led_ch is not None:
@@ -3300,11 +3314,40 @@ class App(tk.Tk):
                 self.log("[I-T] Dry-run: 순서만 확인했으며 저장할 데이터는 없습니다")
                 return
             raise RuntimeError("장비에서 받은 전류 데이터가 없습니다. 저장하지 않았습니다.")
+        events = [(t, seg, pct, name) for (t, seg), (name, pct) in zip(events, marks)]
+        light = {} if p["dark_only"] else {
+            "wavelength": PRETTY_LABEL[p["wl"]], "od": p["od"], "presets": p["presets"]}
         rec = p["session"].add_trace(label, range_A, data, events, {
             "bias_V": p["bias"], "requested_s": total_s, "interval_s": p["interval"],
-            "time_source": source, "mode": "dark" if p["dark_only"] else "light"})
+            "time_source": source, "mode": "dark" if p["dark_only"] else "light", **light})
         self.log(f"[I-T] 완료: {len(data)}점, {data[-1][0]:.1f}s -> {rec['csv_path']}")
         self.after(0, self._refresh_it_list)
+
+    @staticmethod
+    def _it_dt_key(p, range_A):
+        return (p["interval"], range_A, p["ms"]["resolution_digits"],
+                tuple(sorted(p["ms"]["integration"].items())))
+
+    def _it_real_interval(self, p, range_A):
+        """장비가 실제로 한 점을 재는 데 걸리는 시간. 설정 간격보다 느릴 수 있어서
+        이 값으로 점 수를 정해야 설정한 시간에 끝난다. 같은 조건은 한 번만 잰다."""
+        want = p["interval"]
+        dt = self._it_dt.get(self._it_dt_key(p, range_A))
+        if dt is None:
+            if self.smu.dry or want >= 1.0:
+                return want
+            self.log("[I-T] 측정 속도 확인 (0 V, 광원 끔)")
+            k = min(30, max(5, int(round(2.0 / want))))
+            data, _, _ = self._it_acquire({**p, "bias": 0.0}, (k - 1) * want, want, range_A,
+                                          [(None, "speed", 0.0)], None, False)
+            if len(data) < 2:
+                return want
+            dt = (data[-1][0] - data[0][0]) / (len(data) - 1)
+            self._it_dt[self._it_dt_key(p, range_A)] = dt
+        if dt > want * 1.2:
+            self.log(f"    ⚠ 설정 간격 {want:g}s는 장비 속도보다 빨라 실제로는 약 {dt:.2f}s 간격으로 "
+                     "잽니다. 총 시간은 설정대로 맞춥니다 (더 촘촘히: 탭 2 적분 시간을 짧게)")
+        return max(dt, want)
 
     def _it_auto_range(self, p, led_ch, itc):
         """본 측정과 같은 조건으로 2초 재서 고정 Range를 정한다. 다크 모드에서는
@@ -3331,14 +3374,17 @@ class App(tk.Tk):
         return rng
 
     def _it_acquire(self, p, total_s, interval_s, range_A, timeline, led_ch, live,
-                    compliance=None):
+                    compliance=None, real_dt=None):
         """정전압을 걸고 일정 간격으로 전류를 잰다. (data, events, 시간축 출처)를 돌려준다."""
         smu = self.smu
         # 장비의 측정 횟수 상한은 4096점이다. 넘으면 간격을 넓혀 시간을 지킨다.
         if total_s / interval_s + 1 > IT_MAX_READS:
             interval_s = math.ceil(total_s / (IT_MAX_READS - 1) * 100) / 100
             self.log(f"    측정 점이 {IT_MAX_READS}개를 넘어 간격을 {interval_s:g}s로 넓힙니다")
-        n = min(int(round(total_s / interval_s)) + 1, IT_MAX_READS)
+        n = int(round(total_s / interval_s)) + 1
+        if real_dt and real_dt > interval_s * 1.02:
+            n = math.ceil(total_s / real_dt * 1.03) + 1    # 3% 여유, 초과분은 저장 전에 버림
+        n = min(n, IT_MAX_READS)
         # 컴플라이언스가 고정 Range를 넘으면 RI가 거부되므로 Range 값으로 맞춘다.
         comp = compliance if range_A is None else range_A
         # 스윕(VAR1)으로 정의된 채널을 이 측정에서만 정전압(Constant)으로 바꾼다.
@@ -3358,7 +3404,8 @@ class App(tk.Tk):
 
         t0 = time.time()
         events, points, target = [], [], 0.0
-        step, nxt, last_poll = max(1, int(round(0.25 / interval_s))), 1, 0.0
+        shown_dt = max(interval_s, real_dt or 0.0)
+        step, nxt, last_poll = max(1, int(round(0.25 / shown_dt))), 1, 0.0
         if live:
             self._it_live, self._it_live_total = points, total_s
         for k, (level, name, dur) in enumerate(timeline, 1):
@@ -3396,7 +3443,7 @@ class App(tk.Tk):
                                 break
                             if val == 0.0:      # 매뉴얼: 0 = 아직 재지 않은 점
                                 break
-                            points.append(((nxt - 1) * interval_s, val))   # 표시용 어림 시각
+                            points.append(((nxt - 1) * shown_dt, val))   # 표시용 어림 시각
                             nxt += step
                         self.after(0, self._redraw_it_plot)
                 time.sleep(max(0.0, min(0.05, edge - time.time())))
@@ -3428,9 +3475,6 @@ class App(tk.Tk):
         if len(t) > 1 and range_A is not None:
             real = (t[-1] - t[0]) / (len(t) - 1)
             self.log(f"    실제 측정 간격 평균 {real:.3f}s (설정 {interval_s:g}s)")
-            if real > interval_s * 1.2:
-                self.log("    ⚠ 설정한 간격보다 느려서 총 측정 시간이 길어졌습니다. "
-                         "간격을 넓히거나 탭 2에서 적분 시간을 줄이세요")
         bad = sum(1 for _, s in cur if s and s != "N")
         if bad:
             self.log(f"    ⚠ {bad}/{len(cur)}점의 상태가 정상(N)이 아닙니다. "
