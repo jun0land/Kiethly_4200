@@ -698,6 +698,58 @@ IT_COLORS = ["#000000", "#D00000", "#0050D0", "#008000", "#A000A0",
              "#008080", "#806000", "#6A5ACD"]
 
 
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    if ctypes.sizeof(ctypes.c_void_p) == 4:
+        _pack_ = 1          # 32비트 Windows 헤더는 이 구조체를 1바이트로 정렬한다
+    _fields_ = [("hwnd", ctypes.c_void_p), ("wFunc", ctypes.c_uint),
+                ("pFrom", ctypes.c_void_p), ("pTo", ctypes.c_void_p),
+                ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", ctypes.c_int),
+                ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_void_p)]
+
+
+def send_to_recycle_bin(path):
+    """파일을 Windows 휴지통으로 보낸다. 휴지통이 없는 드라이브(USB, 네트워크)면
+    영구 삭제되므로 시도하지 않고 False를 돌려준다."""
+    if os.name != "nt":
+        return False
+    path = os.path.abspath(path)
+    root = os.path.splitdrive(path)[0] + "\\"
+    if ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)) != 3:   # 3 = 고정 디스크
+        return False
+    src = ctypes.create_unicode_buffer(path + "\0")     # 목록 끝 표시로 널 문자가 두 개 필요
+    op = _SHFILEOPSTRUCTW()
+    op.wFunc = 3                                        # FO_DELETE
+    op.pFrom = ctypes.addressof(src)
+    # ALLOWUNDO(휴지통) | NOCONFIRMATION | SILENT | NOERRORUI | WANTNUKEWARNING(영구 삭제면 경고)
+    op.fFlags = 0x0040 | 0x0010 | 0x0004 | 0x0400 | 0x4000
+    ret = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    return ret == 0 and not op.fAnyOperationsAborted and not os.path.exists(path)
+
+
+def discard_file(path):
+    """삭제한 측정 파일을 휴지통으로 보낸다. 안 되면 세션 폴더의 _deleted로 옮긴다.
+    어떤 경우에도 영구 삭제하지 않는다. 옮긴 곳을 돌려준다."""
+    if not os.path.exists(path):
+        return "파일 없음"
+    try:
+        if send_to_recycle_bin(path):
+            return "휴지통"
+    except Exception:  # noqa: BLE001
+        pass
+    folder = os.path.join(os.path.dirname(path), "_deleted")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        stem, ext = os.path.splitext(os.path.basename(path))
+        dst, n = os.path.join(folder, stem + ext), 1
+        while os.path.exists(dst):
+            n += 1
+            dst = os.path.join(folder, f"{stem}_{n}{ext}")
+        os.replace(path, dst)
+        return "_deleted 폴더"
+    except OSError:
+        return "원래 위치(옮기지 못함)"
+
+
 class ITSession:
     """I-T 측정 묶음. 측정이 끝날 때마다 CSV로 바로 저장한다."""
 
@@ -724,12 +776,10 @@ class ITSession:
 
     def remove_at(self, idx):
         rec = self.traces.pop(idx)
-        for path in (rec["csv_path"], rec["events_path"]):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        rec["discarded_to"] = discard_file(rec["csv_path"])
+        discard_file(rec["events_path"])
         self._save_meta()
+        return rec
 
     def _save_meta(self):
         save_json(os.path.join(self.dir, "session.json"), {
@@ -768,6 +818,9 @@ class Session:
         stamp = datetime.now().strftime("%y%m%d_%H%M%S")
         self.dir = os.path.join(base_dir, f"{safe_filename(sample_name)}_{stamp}")
         os.makedirs(self.dir, exist_ok=True)
+        # 파일 번호는 삭제 후에도 계속 늘린다. 목록 순번을 쓰면 중간 항목을 지운 뒤
+        # 같은 라벨을 다시 쟀을 때 남아 있는 CSV를 덮어쓴다.
+        self._next = 1
         self.traces = []  # [{index,label,range_i_A,range_i_str,data,csv_path}]
         self._save_meta()
 
@@ -781,7 +834,8 @@ class Session:
             "data": data,
         }
         rec["csv_path"] = os.path.join(
-            self.dir, f"trace_{idx:02d}_{safe_filename(label)}.csv")
+            self.dir, f"trace_{self._next:02d}_{safe_filename(label)}.csv")
+        self._next += 1
         # data는 (V, I, Status) 3튜플 — Status는 KXCI가 각 점에 붙이는 상태
         # 코드('N'=Normal, 그 외는 컴플라이언스/오버플로 가능성).
         save_csv(rec["csv_path"], ["Voltage (V)", "Current (A)", "Status"], data)
@@ -798,10 +852,7 @@ class Session:
         if not self.traces or idx < 0 or idx >= len(self.traces):
             return None
         rec = self.traces.pop(idx)
-        try:
-            os.remove(rec["csv_path"])
-        except OSError:
-            pass
+        rec["discarded_to"] = discard_file(rec["csv_path"])
         self._renumber()
         self._save_meta()
         return rec
@@ -1077,7 +1128,7 @@ HELP_TEXT = """\
       (KITE 화면처럼 누적해서 볼 수 있다). 전류가 정확히 0으로 읽히면 그래프
       맨 아래에 평평한 선으로 표시된다(사라지지 않음 — "0으로 측정됐다"는
       뜻이지 "그래프가 고장났다"는 뜻이 아니다).
-    - 목록에서 트레이스를 선택하면: 선택 삭제 / 라벨 수정 / 위·아래로 이동이
+    - 목록에서 줄을 눌러 체크(☑)하면: 보기·숨기기 / 삭제(여러 개 가능) / 라벨 수정 / 위·아래로 이동이
       가능하다. 실제 4200(KITE)은 실행·Append만 되고 중간 삭제나 시트 이름
       바꾸기가 안 되지만, 이 프로그램은 엑셀 파일을 우리가 직접 새로 만들기
       때문에 중간 트레이스를 지우거나 순서를 바꿔도 내보내기 결과에는 아무
@@ -2113,21 +2164,15 @@ class App(tk.Tk):
         mid.pack(fill="both", expand=True, pady=8)
 
         list_frame = ttk.LabelFrame(mid, text="측정된 트레이스 (가운데 선을 드래그해 폭 조절)", padding=8)
-        self.trace_tree = ttk.Treeview(list_frame, columns=("show", "label", "range"),
-                                       show="headings", height=8)
-        self.trace_tree.heading("show", text="그래프")
-        self.trace_tree.column("show", width=50, stretch=False, anchor="center")
-        self.trace_tree.bind("<Button-1>", self._on_trace_tree_click)
-        self.trace_tree.heading("label", text="라벨")
-        self.trace_tree.heading("range", text="Range I")
-        self.trace_tree.column("label", width=110, stretch=True)
-        self.trace_tree.column("range", width=90, stretch=False)
+        self.trace_tree = self._make_check_list(
+            list_frame, 8, lambda: self.session.traces if self.session else [],
+            self._refresh_trace_list)
         self.trace_tree.pack(fill="both", expand=True, side="left")
         btn_col = ttk.Frame(list_frame)
         btn_col.pack(side="left", padx=8, fill="y")
-        ttk.Button(btn_col, text="그래프 보기/숨기기",
+        ttk.Button(btn_col, text="보기/숨기기",
             command=self.toggle_selected_visibility).pack(pady=2, fill="x")
-        self._register_busy_widget(ttk.Button(btn_col, text="선택 삭제",
+        self._register_busy_widget(ttk.Button(btn_col, text="삭제",
             command=self.delete_selected_trace)).pack(pady=2, fill="x")
         self._register_busy_widget(ttk.Button(btn_col, text="라벨 수정",
             command=self.edit_selected_label)).pack(pady=2, fill="x")
@@ -2135,7 +2180,7 @@ class App(tk.Tk):
             command=lambda: self.move_selected(-1))).pack(pady=2, fill="x")
         self._register_busy_widget(ttk.Button(btn_col, text="아래로 ▼",
             command=lambda: self.move_selected(1))).pack(pady=2, fill="x")
-        ttk.Label(btn_col, text="그래프 칸(☑/☐)을 누르면\n보기·숨기기 전환\n중간 삭제·순서 변경 가능", foreground="gray",
+        ttk.Label(btn_col, text="줄 클릭 = 체크(☑)\n맨 위 ☐ = 전체 체크\n'그래프' 칸 클릭 =\n그 줄만 표시/숨김", foreground="gray",
                  justify="left").pack(pady=(8, 0), anchor="w")
 
         plot_frame = ttk.LabelFrame(mid, text="그래프 (누적, |I| 로그스케일, 10:8 비율)", padding=4)
@@ -2640,9 +2685,7 @@ class App(tk.Tk):
             self.filename_lbl.config(text="내보낼 파일명: (세션 없음)")
             self._redraw_plot()
             return
-        for t in self.session.traces:
-            self.trace_tree.insert("", "end", values=(
-                "☐" if t.get("hidden") else "☑", t["label"], t["range_i_str"]))
+        self._fill_check_list(self.trace_tree, self.session.traces)
         bracket = self.session.bracket_code()
         self.bracket_lbl.config(text=f"브래킷: {bracket}")
         # "엑셀 내보내기"를 누르면 실제로 저장될 이름을 미리 보여준다 —
@@ -2652,51 +2695,94 @@ class App(tk.Tk):
         self.filename_lbl.config(text=f"내보낼 파일명:  ({safe_filename(name)})[{bracket}].xlsx")
         self._redraw_plot()
 
-    def _on_trace_tree_click(self, event):
-        """'그래프' 칸(☑/☐)을 누르면 그 트레이스를 그래프에서 보이거나 숨긴다.
-        측정 데이터와 엑셀 내보내기에는 영향이 없다(그래프 표시만 바뀜)."""
-        if self.trace_tree.identify_region(event.x, event.y) != "cell":
-            return
-        if self.trace_tree.identify_column(event.x) != "#1":
-            return
-        row = self.trace_tree.identify_row(event.y)
-        if not row or not self.session:
-            return
-        self._toggle_visibility(self.trace_tree.index(row))
-        return "break"
+    # ---------- 체크 목록 (탭 3·탭 4 공용) ----------
+    # 체크(☑)는 '버튼을 적용할 대상'이라는 뜻 하나로만 쓴다. 그래프에 보이는지는
+    # 옆의 '그래프' 칸에 글자로 따로 보여준다.
+    def _make_check_list(self, parent, height, get_traces, refresh):
+        tree = ttk.Treeview(parent, columns=("pick", "label", "range", "show"),
+                            show="headings", height=height, selectmode="none")
+        for col, text, width, stretch in (("pick", "☐", 34, False), ("label", "라벨", 100, True),
+                                          ("range", "Range I", 66, False),
+                                          ("show", "그래프", 52, False)):
+            tree.heading(col, text=text)
+            tree.column(col, width=width, minwidth=30, stretch=stretch,
+                        anchor="w" if col == "label" else "center")
+        tree.tag_configure("hidden", foreground="#999")
+        tree.tag_configure("checked", background="#fde3da")
 
-    def _toggle_visibility(self, idx):
-        if not self.session or not (0 <= idx < len(self.session.traces)):
+        def click(event):
+            row = tree.identify_row(event.y)
+            if row and tree.identify_region(event.x, event.y) == "cell":
+                t = get_traces()[tree.index(row)]
+                # '그래프' 칸은 그 줄만 바로 보이기/숨기기, 나머지 칸은 체크
+                key = "hidden" if tree.identify_column(event.x) == "#4" else "checked"
+                t[key] = not t.get(key, False)
+                refresh()
+                return "break"
+
+        def check_all():
+            traces = get_traces()
+            on = not all(t.get("checked") for t in traces)
+            for t in traces:
+                t["checked"] = on
+            refresh()
+
+        tree.heading("pick", command=check_all)
+        tree.bind("<Button-1>", click)
+        return tree
+
+    def _fill_check_list(self, tree, traces):
+        top = tree.yview()[0]       # 다시 그려도 스크롤 위치를 유지한다
+        tree.delete(*tree.get_children())
+        for t in traces:
+            tags = [k for k in ("hidden", "checked") if t.get(k)]
+            tree.insert("", "end", tags=tags, values=(
+                "☑" if t.get("checked") else "☐", t["label"], t["range_i_str"],
+                "숨김" if t.get("hidden") else "표시"))
+        tree.heading("pick", text="☑" if traces and all(
+            t.get("checked") for t in traces) else "☐")
+        tree.yview_moveto(top)
+
+    def _checked(self, session, one=False):
+        """체크한 항목의 번호 목록. 없으면(one이면 하나가 아니면) 안내하고 빈 목록."""
+        picks = [i for i, t in enumerate(session.traces) if t.get("checked")] if session else []
+        if not picks:
+            messagebox.showinfo("선택 없음", "목록에서 줄을 눌러 먼저 체크(☑)하세요.")
+        elif one and len(picks) > 1:
+            messagebox.showinfo("하나만 선택", "이 기능은 항목을 하나만 체크했을 때 쓸 수 있습니다.")
+            return []
+        return picks
+
+    def _toggle_checked(self, session, refresh):
+        """체크한 항목을 한꺼번에 숨긴다. 이미 모두 숨겨져 있으면 다시 보인다."""
+        picks = self._checked(session)
+        if picks:
+            hide = any(not session.traces[i].get("hidden") for i in picks)
+            for i in picks:
+                session.traces[i]["hidden"] = hide
+            refresh()
+
+    def _delete_checked(self, session, refresh):
+        picks = self._checked(session)
+        if not picks:
             return
-        t = self.session.traces[idx]
-        t["hidden"] = not t.get("hidden", False)
-        self._refresh_trace_list()
-        children = self.trace_tree.get_children()
-        if idx < len(children):
-            self.trace_tree.selection_set(children[idx])
+        names = [f"{i + 1}. {session.traces[i]['label']} ({session.traces[i]['range_i_str']})"
+                 for i in picks]
+        shown = "\n".join(names[:12]) + (f"\n… 외 {len(names) - 12}개" if len(names) > 12 else "")
+        if not messagebox.askyesno(
+                "삭제", f"체크한 {len(picks)}개를 삭제할까요?\n\n{shown}\n\n"
+                "CSV 파일은 휴지통으로 이동합니다.",
+                icon="warning", default="no"):
+            return
+        where = {session.remove_at(i)["discarded_to"] for i in reversed(picks)}
+        self.log(f"[세션] {len(picks)}개 삭제: {', '.join(names)} → CSV 위치: {', '.join(sorted(where))}")
+        refresh()
 
     def toggle_selected_visibility(self):
-        idx = self._selected_index()
-        if idx is None:
-            messagebox.showinfo("선택 없음", "그래프에서 보이거나 숨길 트레이스를 목록에서 먼저 선택하세요.")
-            return
-        self._toggle_visibility(idx)
-
-    def _selected_index(self):
-        sel = self.trace_tree.selection()
-        if not sel or not self.session:
-            return None
-        return self.trace_tree.index(sel[0])
+        self._toggle_checked(self.session, self._refresh_trace_list)
 
     def delete_selected_trace(self):
-        idx = self._selected_index()
-        if idx is None:
-            messagebox.showinfo("선택 없음", "삭제할 트레이스를 목록에서 먼저 선택하세요.")
-            return
-        rec = self.session.remove_at(idx)
-        self._refresh_trace_list()
-        if rec:
-            self.log(f"[세션] 트레이스 삭제: {rec['label']} ({rec['range_i_str']})")
+        self._delete_checked(self.session, self._refresh_trace_list)
 
     def _ask_label(self, current):
         top = tk.Toplevel(self)
@@ -2718,10 +2804,10 @@ class App(tk.Tk):
         return result["value"]
 
     def edit_selected_label(self):
-        idx = self._selected_index()
-        if idx is None:
-            messagebox.showinfo("선택 없음", "라벨을 수정할 트레이스를 목록에서 먼저 선택하세요.")
+        picks = self._checked(self.session, one=True)
+        if not picks:
             return
+        idx = picks[0]
         current = self.session.traces[idx]["label"]
         new_label = self._ask_label(current)
         if new_label and new_label != current:
@@ -2730,13 +2816,9 @@ class App(tk.Tk):
             self.log(f"[세션] 라벨 변경: {current} -> {new_label}")
 
     def move_selected(self, delta):
-        idx = self._selected_index()
-        if idx is None:
-            return
-        if self.session.move(idx, delta):
-            self._refresh_trace_list()
-            children = self.trace_tree.get_children()
-            self.trace_tree.selection_set(children[idx + delta])
+        picks = self._checked(self.session, one=True)
+        if picks and self.session.move(picks[0], delta):
+            self._refresh_trace_list()      # 체크는 항목을 따라간다
 
     def choose_export_dir(self):
         cur = self.export_dir_var.get().strip()
@@ -2819,7 +2901,7 @@ class App(tk.Tk):
         traces = [t for t in all_traces if not t.get("hidden")]
         if not traces:
             c.create_text(cw // 2, ch_ // 2, text="모든 트레이스가 숨겨져 있습니다\n"
-                                                  "(목록의 그래프 칸 ☐를 눌러 다시 표시)",
+                                                  "(목록에서 체크한 뒤 보기/숨기기를 누르면 다시 표시)",
                           fill="gray", justify="center")
             return
         all_v = [v for t in traces for v, i, *_ in t["data"]]
@@ -3187,16 +3269,11 @@ class App(tk.Tk):
         btns.pack(side="bottom", fill="x", pady=(4, 0))
         ttk.Button(btns, text="보기/숨기기", command=self._it_toggle_selected).pack(side="left")
         self._register_busy_widget(ttk.Button(
-            btns, text="선택 삭제", command=self._it_delete_selected)).pack(side="left", padx=4)
-        self.it_tree = ttk.Treeview(lf, columns=("show", "label", "range"),
-                                    show="headings", height=5)
-        for col, text, width, stretch in (("show", "그래프", 50, False),
-                                          ("label", "라벨", 160, True),
-                                          ("range", "Range I", 70, False)):
-            self.it_tree.heading(col, text=text)
-            self.it_tree.column(col, width=width, stretch=stretch)
+            btns, text="삭제", command=self._it_delete_selected)).pack(side="left", padx=4)
+        self.it_tree = self._make_check_list(
+            lf, 5, lambda: self.it_session.traces if self.it_session else [],
+            self._refresh_it_list)
         self.it_tree.pack(fill="both", expand=True)
-        self.it_tree.bind("<Button-1>", self._on_it_tree_click)
 
         pf = ttk.LabelFrame(mid, text="I-T 그래프", padding=4)
         opts = ttk.Frame(pf)
@@ -3269,47 +3346,15 @@ class App(tk.Tk):
         return True
 
     def _refresh_it_list(self):
-        self.it_tree.delete(*self.it_tree.get_children())
-        for t in (self.it_session.traces if self.it_session else []):
-            self.it_tree.insert("", "end", values=(
-                "☐" if t.get("hidden") else "☑", t["label"], t["range_i_str"]))
+        self._fill_check_list(
+            self.it_tree, self.it_session.traces if self.it_session else [])
         self._redraw_it_plot()
 
-    def _it_selected(self):
-        sel = self.it_tree.selection()
-        if not sel or not self.it_session:
-            messagebox.showinfo("선택 없음", "I-T 측정 목록에서 항목을 먼저 선택하세요.")
-            return None
-        return self.it_tree.index(sel[0])
-
-    def _it_toggle(self, idx):
-        t = self.it_session.traces[idx]
-        t["hidden"] = not t.get("hidden", False)
-        self._refresh_it_list()
-        self.it_tree.selection_set(self.it_tree.get_children()[idx])
-
-    def _on_it_tree_click(self, event):
-        row = self.it_tree.identify_row(event.y)
-        if row and self.it_session and self.it_tree.identify_column(event.x) == "#1":
-            self._it_toggle(self.it_tree.index(row))
-            return "break"
-
     def _it_toggle_selected(self):
-        idx = self._it_selected()
-        if idx is not None:
-            self._it_toggle(idx)
+        self._toggle_checked(self.it_session, self._refresh_it_list)
 
     def _it_delete_selected(self):
-        idx = self._it_selected()
-        if idx is None:
-            return
-        label = self.it_session.traces[idx]["label"]
-        if not messagebox.askyesno("선택 삭제", f"'{label}' 측정을 삭제할까요?\n"
-                                   "저장된 CSV도 함께 지워집니다.", default="no"):
-            return
-        self.it_session.remove_at(idx)
-        self.log(f"[I-T] 삭제: {label}")
-        self._refresh_it_list()
+        self._delete_checked(self.it_session, self._refresh_it_list)
 
     def export_it_excel(self):
         if not self.it_session or not self.it_session.traces:
