@@ -2030,13 +2030,22 @@ class App(tk.Tk):
         내부적으로는 원래 키('940nm')로 되돌려써야 led_settings/it_config 등과 맞는다."""
         return WL_DISPLAY_TO_KEY.get(self.wl_var.get(), WAVELENGTHS[0])
 
-    def _od_list(self, wl):
-        ods = sorted(self.led_presets.get(wl, {}).keys())
-        return ods or [DEFAULT_OD]
+    def _od_list(self):
+        """OD 목록은 **모든 파장이 공유**한다. ND 필터는 파장과 무관하게 같은 것을
+        끼우므로, 한 파장에서 등록한 OD는 다른 파장에서도 바로 고를 수 있어야 한다.
+        (예전에는 그 파장에 프리셋을 저장한 OD만 보여서 940 nm에만 OD가 있었다)
+        세기 프리셋(%)은 파장마다 광량이 달라 공유하지 않는다."""
+        ods = {DEFAULT_OD}
+        for by_od in self.led_presets.values():
+            ods.update(by_od.keys())
+
+        def key(od):
+            m = _NUM.search(od)
+            return (float(m.group()) if m else float("inf"), od)
+        return sorted(ods, key=key)
 
     def _refresh_od_options(self):
-        wl = self._wl_key()
-        ods = self._od_list(wl)
+        ods = self._od_list()
         self.od_combo.config(values=ods)
         if self.od_var.get() not in ods:
             self.od_var.set(ods[0])
@@ -2052,7 +2061,7 @@ class App(tk.Tk):
         if vals:
             self.pct_combo.current(0)
         else:
-            self.preset_pct_var.set("")
+            self.preset_pct_var.set("(프리셋 없음)")
 
     def _on_preset_selected(self, _event=None):
         """세기 프리셋을 **사용자가 드롭다운에서 직접 고른 경우에만** 그 %를
@@ -2820,8 +2829,7 @@ class App(tk.Tk):
                         f"→ dark {n + 1}번 · light {n}번 자동 반복")
 
         def refresh_it_od_options(*_):
-            wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
-            ods = sorted(self.led_presets.get(wl, {}).keys()) or [DEFAULT_OD]
+            ods = self._od_list()
             it_od_combo.config(values=ods)
             if self.it_od_var.get() not in ods:
                 self.it_od_var.set(ods[0])
@@ -2829,6 +2837,8 @@ class App(tk.Tk):
 
         wl_cb.bind("<<ComboboxSelected>>", refresh_it_od_options)
         it_od_combo.bind("<<ComboboxSelected>>", refresh_presets_preview)
+        # 탭 3에서 새 OD를 등록한 뒤에도 목록이 최신이도록, 펼칠 때마다 다시 읽는다
+        it_od_combo.config(postcommand=lambda: it_od_combo.config(values=self._od_list()))
         # <<ComboboxSelected>>는 실제 마우스 선택에서만 뜬다 — 프로그램에서
         # .set()으로 값을 바꾸는 경우까지 확실히 반영되도록 trace도 같이 건다.
         self.it_od_var.trace_add("write", lambda *_: refresh_presets_preview())
