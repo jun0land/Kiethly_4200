@@ -33,6 +33,7 @@ NBEDL-Exp-Assistant / Photodetector I-V Studio(둘 다 Streamlit)와 색·폰트
 from __future__ import annotations
 
 import sys
+import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
 
@@ -124,6 +125,62 @@ def pick_font(root, stack, default="TkDefaultFont"):
         if f in fams:
             return f
     return default
+
+
+def _mix(fg, bg, a):
+    """bg 위에 fg를 투명도 a(0~1)로 겹친 색."""
+    f, g = (tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in (fg, bg))
+    return "#%02x%02x%02x" % tuple(round(x * a + y * (1 - a)) for x, y in zip(f, g))
+
+
+def _seg_dist(x, y, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    t = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)))
+    return ((x - x1 - t * dx) ** 2 + (y - y1 - t * dy) ** 2) ** 0.5
+
+
+def _indicator(root, size, kind, on, enabled):
+    """체크박스(사각형+체크)와 라디오(원+점) 표시를 같은 색·크기로 그린다.
+    clam 기본 체크 표시는 X라서 켜진 상태가 꺼진 것처럼 보인다."""
+    main = ACCENT if enabled else "#e8c7bc"
+    edge = main if on else (BORDER_STRONG if enabled else BORDER)
+    fill = main if on and kind == "check" else SURFACE
+    img = tk.PhotoImage(master=root, width=size + max(4, size // 3), height=size)
+    c, half, line = size / 2, size / 2 - 0.5, max(1.2, size / 11)
+    r = size * 0.22 if kind == "check" else half
+    cover = lambda d: max(0.0, min(1.0, 0.5 - d))      # 경계에서의 거리 → 덮는 비율
+    for py in range(size):
+        for px in range(size):
+            x, y = px + 0.5, py + 0.5
+            qx, qy = max(abs(x - c) - half + r, 0), max(abs(y - c) - half + r, 0)
+            d = (qx * qx + qy * qy) ** 0.5 - r
+            if cover(d) <= 0:
+                continue                                # 바깥은 투명하게 둔다
+            col = _mix(fill, edge, cover(d + line))
+            if on and kind == "check":
+                k = min(_seg_dist(x, y, size * .26, size * .52, size * .43, size * .69),
+                        _seg_dist(x, y, size * .43, size * .69, size * .75, size * .33))
+                col = _mix("#ffffff", col, cover(k - size * 0.065))
+            elif on:
+                k = ((x - c) ** 2 + (y - c) ** 2) ** 0.5
+                col = _mix(main, col, cover(k - size * 0.25))
+            img.put(_mix(col, BG, cover(d)), (px, py))
+    return img
+
+
+def _style_indicators(root, st, scale):
+    size = max(14, int(round(16 * scale)))
+    root._nbedl_indicators = keep = []      # 참조를 잃으면 그림이 사라진다
+    for kind, name in (("check", "Checkbutton"), ("radio", "Radiobutton")):
+        off, on, off_x, on_x = (_indicator(root, size, kind, o, e)
+                                for e in (True, False) for o in (False, True))
+        keep += [off, on, off_x, on_x]
+        elem = f"NBEDL.{kind}"
+        st.element_create(elem, "image", off, ("disabled", "selected", on_x),
+                          ("disabled", off_x), ("selected", on))
+        st.layout(f"T{name}", [(f"{name}.padding", {"sticky": "nswe", "children": [
+            (elem, {"side": "left", "sticky": ""}),
+            (f"{name}.label", {"side": "left", "sticky": "nswe"})]})])
 
 
 def apply(root):
@@ -220,6 +277,13 @@ def apply(root):
     st.configure("TCheckbutton", background=BG, foreground=TEXT, focuscolor=ACCENT)
     st.map("TCheckbutton", background=[("active", BG)],
            indicatorcolor=[("selected", ACCENT), ("!selected", SURFACE)])
+    st.configure("TRadiobutton", background=BG, foreground=TEXT)
+    st.map("TRadiobutton", background=[("active", BG)], foreground=[("active", ACCENT_HOVER)])
+    st.map("TCheckbutton", foreground=[("active", ACCENT_HOVER)])
+    try:
+        _style_indicators(root, st, scale)
+    except Exception as e:  # noqa: BLE001 — 실패하면 clam 기본 모양으로 쓴다
+        print(f"[테마] 체크/선택 표시 적용 실패(무시): {e}")
     st.configure("TScale", background=BG, troughcolor=SURFACE_ALT,
                  bordercolor=BORDER, lightcolor=ACCENT, darkcolor=ACCENT)
     st.map("TScale", background=[("active", BG)])
