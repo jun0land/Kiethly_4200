@@ -634,12 +634,40 @@ class BioLED:
             self.log(f"    ⚠ SetNormalCurrent(ch{channel}, {percent}%) ret={ret} "
                     f"(-1=핸들/채널 오류, 1=장치 오류 / 이 장비 채널 수={self.channels})")
 
+    def turn_on(self, channel, percent, ramp_s=0.0, should_abort=None):
+        """꺼진 광원을 0%에서 목표 세기까지 ramp_s초에 걸쳐 올린다 (0.1% 단위).
+
+        출력 모드를 먼저 켜면 장치에 남은 이전 세기로 번쩍일 수 있으므로, 0%를
+        먼저 넣고 켠다. SDK에 SoftStart 함수가 있지만 인자를 확인하지 못해 쓰지 않는다."""
+        if self.dry:
+            self.log(f"    [LED] ch{channel} 0 → {percent}% ({ramp_s:g}s)")
+            return
+        self._check_channel(channel)
+        self.dll.MTUSB_BLSDriverSetNormalCurrent(self.handle, channel, 0)
+        self.dll.MTUSB_BLSDriverSetMode(self.handle, channel, BLS_MODE_NORMAL)
+        goal, sent, t0 = int(round(percent * 10)), 0, time.time()
+        while ramp_s > 0:
+            frac = (time.time() - t0) / ramp_s
+            if frac >= 1.0:
+                break
+            if should_abort is not None and should_abort():
+                return
+            now = int(goal * frac)
+            if now != sent:
+                self.dll.MTUSB_BLSDriverSetNormalCurrent(self.handle, channel, now)
+                sent = now
+            time.sleep(0.01)
+        self.set_percent(channel, percent)
+
     def off(self, channel):
         if self.dry:
             self.log(f"    [LED] ch{channel} OFF")
             return
         self._check_channel(channel)
-        self.dll.MTUSB_BLSDriverSetMode(self.handle, channel, BLS_MODE_DISABLE)
+        try:    # 다음에 켤 때 이전 세기가 남아 있지 않도록 0%로 내려 둔다
+            self.dll.MTUSB_BLSDriverSetNormalCurrent(self.handle, channel, 0)
+        finally:
+            self.dll.MTUSB_BLSDriverSetMode(self.handle, channel, BLS_MODE_DISABLE)
 
     def close(self):
         if not self.dry and self.dll and self.handle is not None:
@@ -661,6 +689,8 @@ def save_csv(path, header, rows):
 
 IT_RANGE_AUTO = "자동 (2초 미리 재기)"
 OD_RANGE_DARK = "_dark"       # OD별 Range 표에서 I-T 다크 모드가 쓰는 키
+LED_RAMP_DEFAULT_S = 0.5     # 광원을 서서히 켜는 시간
+LED_RAMP_MAX_S = 5.0
 IT_AUTO_RANGE_MIN_A = 1e-7   # 프리앰프가 없어도 되는 최저 Range
 IT_EVENT_HEAD = ["Elapsed (s)", "Segment", "LED (%)", "Preset"]
 IT_MAX_READS = 4096          # KXCI NR 명령 상한
@@ -713,12 +743,12 @@ class ITSession:
         ws = wb.active
         ws.title = "Summary"
         ws.append(["Sheet", "Label", "Range I", "Bias (V)", "Interval (s)", "Time source",
-                   "Wavelength", "OD", "Presets"])
+                   "Wavelength", "OD", "Presets", "LED ramp (s)"])
         for k, t in enumerate(self.traces, 1):
             i = t["info"]
             ws.append([f"IT{k}", t["label"], t["range_i_str"], i["bias_V"],
                        i["interval_s"], i["time_source"], i.get("wavelength", ""), i.get("od", ""),
-                       ", ".join(f"{q['label']} ({q['percent']}%)" for q in i.get("presets", []))])
+                       ", ".join(f"{q['label']} ({q['percent']}%)" for q in i.get("presets", [])), i.get("ramp_s", "")])
             s = wb.create_sheet(f"IT{k}")
             s.append(["Time (s)", "Current (A)", "Status", None, *IT_EVENT_HEAD])
             for r, d in enumerate(t["data"]):
@@ -1118,6 +1148,8 @@ class App(tk.Tk):
         self.it_session = None   # ITSession (탭 4)
         self._it_live = None     # I-T 측정 중 실시간으로 그릴 점
         self._it_live_total = 0.0
+        self.led_ramp_var = tk.StringVar(
+            value=str(self.presets_cfg.get("led_ramp_s", LED_RAMP_DEFAULT_S)))
         self._comp_limit = {}    # Range를 낮추기 전의 (일부러 낮게 둔) 컴플라이언스
         self._it_dt = {}         # 측정 조건별 실제 점 간격(초)
         # Dry-run 상태를 껐다 켰다 했는데 앱을 재시작하면 기본값(True)으로
@@ -1849,6 +1881,10 @@ class App(tk.Tk):
         측정 시작 때와 창을 닫을 때 호출 — 입력칸이 비어 있는 등 값을 못 읽는
         상태면 조용히 건너뛴다(저장 실패가 측정을 막으면 안 된다)."""
         try:
+            try:
+                self.presets_cfg["led_ramp_s"] = self._led_ramp_s()
+            except ValueError:
+                pass
             self.presets_cfg["last_used"] = self._collect_measure_settings()
             save_json(STATION_PRESETS_FILE, self.presets_cfg)
         except Exception:  # noqa: BLE001
@@ -2026,10 +2062,13 @@ class App(tk.Tk):
                   ).grid(row=0, column=9, padx=2)
 
         ttk.Label(live, foreground="gray",
-                 text="슬라이더 드래그 / 슬라이더·숫자칸 클릭 후 ↑↓키로 0.1 %씩 → 즉시 반영. "
-                      "세기 프리셋을 고르면 그 값이 바로 들어옴. "
+                 text="슬라이더·숫자칸 클릭 후 ↑↓키로 0.1 %씩 조절. "
                       "OD = ND 필터 값(OD0=필터 없음), 새 OD는 직접 입력."
-                 ).grid(row=1, column=0, columnspan=10, sticky="w", pady=(2, 0))
+                 ).grid(row=1, column=0, columnspan=7, sticky="w", pady=(2, 0))
+        ramp = ttk.Frame(live)
+        ramp.grid(row=1, column=7, columnspan=3, sticky="e", pady=(2, 0))
+        ttk.Label(ramp, text="서서히 켜기(s), 0 = 바로").pack(side="left")
+        ttk.Entry(ramp, textvariable=self.led_ramp_var, width=5).pack(side="left", padx=(4, 0))
 
         # (실시간 조절 상태 변수는 __init__에서 초기화 — _build 도중 실패해도
         #  destroy -> disconnect_all 경로에서 AttributeError가 안 나도록)
@@ -2143,6 +2182,16 @@ class App(tk.Tk):
             m = _NUM.search(od)
             return (float(m.group()) if m else float("inf"), od)
         return sorted(ods, key=key)
+
+    def _led_ramp_s(self):
+        """서서히 켜는 시간(초). 잘못된 값이면 ValueError."""
+        try:
+            v = float(self.led_ramp_var.get())
+        except ValueError:
+            v = -1.0
+        if not 0 <= v <= LED_RAMP_MAX_S:
+            raise ValueError(f"서서히 켜기는 0~{LED_RAMP_MAX_S:g}초로 입력하세요 (0 = 바로 켜기).")
+        return v
 
     # ---------- OD별 Range I ----------
     def _od_range(self, key):
@@ -2340,7 +2389,10 @@ class App(tk.Tk):
                 self.led.off(self.led_settings["channels"][self._live_wl]["channel"])
                 self.log(f"[LED] 파장 변경 — {PRETTY_LABEL[self._live_wl]} 끔")
             ch_info = self.led_settings["channels"][wl]
-            self.led.set_percent(ch_info["channel"], pct)
+            if self._live_wl == wl:
+                self.led.set_percent(ch_info["channel"], pct)
+            else:       # 꺼져 있던 광원을 새로 켜는 경우에만 서서히 올린다
+                self.led.turn_on(ch_info["channel"], pct, self._led_ramp_s())
             self._live_wl = wl
             return True
         except Exception as e:  # noqa: BLE001
@@ -2960,7 +3012,7 @@ class App(tk.Tk):
                 raise RuntimeError(f"먼저 {PRETTY_LABEL[wl]} · {od}의 세기 프리셋을 선택/등록하세요.")
             pct = presets[sel]["percent"]
             ch_info = self.led_settings["channels"][wl]
-            self.led.set_percent(ch_info["channel"], pct)
+            self.led.turn_on(ch_info["channel"], pct, self._led_ramp_s(), self._abort_evt.is_set)
             self.log(f"[LED] {wl} · {od} @ {pct}% 켬")
         else:
             self.log("[LED] ⚠ BioLED 미연결 — 광원 수동 점등 가정하고 진행")
@@ -3072,6 +3124,7 @@ class App(tk.Tk):
         od_cb.config(postcommand=lambda: od_cb.config(values=self._od_list()))
         field(light_row, "꺼짐(s)", self.it_dark_s_var, 6)
         field(light_row, "켜짐(s)", self.it_light_s_var, 6)
+        field(light_row, "서서히 켜기(s)", self.led_ramp_var, 5)
         self.it_presets_lbl = ttk.Label(box, text="", foreground="#555")
 
         def refresh_presets(*_):
@@ -3387,6 +3440,9 @@ class App(tk.Tk):
             if not dark_only:
                 if self.led is None:
                     raise ValueError("먼저 BioLED를 연결하세요.")
+                p["ramp_s"] = self._led_ramp_s()
+                if p["ramp_s"] >= p["light_s"]:
+                    raise ValueError("서서히 켜는 시간은 켜짐 시간보다 짧아야 합니다.")
                 wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
                 od = self.it_od_var.get().strip() or DEFAULT_OD
                 p["wl"], p["od"] = wl, od
@@ -3478,7 +3534,8 @@ class App(tk.Tk):
             raise RuntimeError("장비에서 받은 전류 데이터가 없습니다. 저장하지 않았습니다.")
         events = [(t, seg, pct, name) for (t, seg), (name, pct) in zip(events, marks)]
         light = {} if p["dark_only"] else {
-            "wavelength": PRETTY_LABEL[p["wl"]], "od": p["od"], "presets": p["presets"]}
+            "wavelength": PRETTY_LABEL[p["wl"]], "od": p["od"], "presets": p["presets"],
+            "ramp_s": p["ramp_s"]}
         rec = p["session"].add_trace(label, range_A, data, events, {
             "bias_V": p["bias"], "requested_s": total_s, "interval_s": p["interval"],
             "time_source": source, "mode": "dark" if p["dark_only"] else "light", **light})
@@ -3518,7 +3575,8 @@ class App(tk.Tk):
                  ("광원 끔)" if led_ch is None else f"광원 {p['presets'][-1]['percent']}%)"))
         try:
             if led_ch is not None:
-                self.led.set_percent(led_ch, p["presets"][-1]["percent"])
+                self.led.turn_on(led_ch, p["presets"][-1]["percent"], p["ramp_s"],
+                                 self._abort_evt.is_set)
                 time.sleep(1.0)
             data, _, _ = self._it_acquire(p, 2.0, 0.2, None, [(None, "range", 2.0)],
                                           None, False, itc.get("compliance_A", 1e-3))
@@ -3571,12 +3629,12 @@ class App(tk.Tk):
         if live:
             self._it_live, self._it_live_total = points, total_s
         for k, (level, name, dur) in enumerate(timeline, 1):
+            events.append((round(time.time() - t0, 3), name))   # 켜기 시작한 시각
             if led_ch is not None:
                 if level is None:
                     self.led.off(led_ch)
                 else:
-                    self.led.set_percent(led_ch, level)
-            events.append((round(time.time() - t0, 3), name))
+                    self.led.turn_on(led_ch, level, p["ramp_s"], self._abort_evt.is_set)
             target += min(dur, 0.3) if smu.dry else dur
             edge = t0 + target
             while time.time() < edge:
