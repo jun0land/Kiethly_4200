@@ -1173,3 +1173,9 @@ IPv4가 `192.168.0.x`가 아니면 그 즉시 원인 확정 — Wi-Fi를 익스�
 - 광원 모드에서는 구간마다 프리셋 이름과 세기(%)를 `_events.csv`와 엑셀에 남기고, 파장·OD·프리셋 목록을 엑셀 Summary와 session.json에 남긴다.
 - 설정 간격보다 장비가 느리면 총 시간이 늘어나는 문제: 같은 Range·적분 조건에서 0 V, 광원 끔으로 실제 점 간격을 먼저 재고(`_it_real_interval`, 조건당 한 번) 그 값으로 NR을 정한다. 설정 시간을 넘는 여유분은 저장 전에 버린다.
 - 가짜 장비 응답으로만 확인했다. **실기 확인 전**(특히 RD, 시간 기록 이름, IN/NR 정전압 측정).
+
+### 0-22. OD별 Range I, 다크 I-T 기본 60초, I-T 저장 폴더 (2026-12-23)
+- `station_presets.json`의 `od_ranges`에 OD별 Range 라벨을 저장한다(`_dark`는 I-T 다크 모드용). OD를 고르면 탭 2의 Range(I-V) 또는 탭 4의 Range에 자동 적용된다. 설정 창은 `edit_od_ranges()`로 탭 3과 탭 4가 함께 쓴다.
+- Range를 낮췄다가 올릴 때, 일부러 낮게 둔 컴플라이언스(Range의 95% 미만)는 `_comp_limit`에 기억했다가 되돌린다.
+- I-T 저장 폴더는 `station_config.json`의 `it_export_dir`에 저장하며 CSV와 엑셀에 함께 쓴다. 탭 3의 `export_dir`와 별개다.
+- Xvfb와 가짜 장비로 확인했다. 실기 확인 전.

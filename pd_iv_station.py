@@ -660,6 +660,7 @@ def save_csv(path, header, rows):
 
 
 IT_RANGE_AUTO = "자동 (2초 미리 재기)"
+OD_RANGE_DARK = "_dark"       # OD별 Range 표에서 I-T 다크 모드가 쓰는 키
 IT_AUTO_RANGE_MIN_A = 1e-7   # 프리앰프가 없어도 되는 최저 Range
 IT_EVENT_HEAD = ["Elapsed (s)", "Segment", "LED (%)", "Preset"]
 IT_MAX_READS = 4096          # KXCI NR 명령 상한
@@ -1117,6 +1118,7 @@ class App(tk.Tk):
         self.it_session = None   # ITSession (탭 4)
         self._it_live = None     # I-T 측정 중 실시간으로 그릴 점
         self._it_live_total = 0.0
+        self._comp_limit = {}    # Range를 낮추기 전의 (일부러 낮게 둔) 컴플라이언스
         self._it_dt = {}         # 측정 조건별 실제 점 간격(초)
         # Dry-run 상태를 껐다 켰다 했는데 앱을 재시작하면 기본값(True)으로
         # 되돌아가서 "분명 껐는데 왜 로그가 dry-run 형태로 나오지" 하고 혼란을
@@ -1890,6 +1892,8 @@ class App(tk.Tk):
         self._last_range_A = None
         self.range_val_var.set(RANGE_LABELS.get(p["range_A"], RANGE_LABELS[FIXED_RANGES_A[0]]))
         self.range_dark_same_var.set(p["range_dark_same"])
+        self._comp_limit.clear()
+        self._apply_od_range()
         self.log(f"[프리셋] '{name}' 불러옴")
 
     # ======================================================
@@ -1964,10 +1968,20 @@ class App(tk.Tk):
             light_frame, text="선택 광원 I-V 측정", style="Accent.TButton",
             command=lambda: self._run_worker(self._measure_photo, what="광전류 I-V"))
         ).grid(row=0, column=6, padx=(16, 0), pady=2)
+        self.od_range_btn = ttk.Button(light_frame, command=self.edit_od_ranges)
+        self._register_busy_widget(self.od_range_btn).grid(row=0, column=7, padx=(8, 0), pady=2)
+
+        def show_range(*_):
+            auto = self.range_mode_var.get() == "auto"
+            self.od_range_btn.config(
+                text=f"Range I: {'auto' if auto else self.range_val_var.get()} (OD별 설정)")
+        self.range_val_var.trace_add("write", show_range)
+        self.range_mode_var.trace_add("write", show_range)
+        show_range()
 
         # ---- 실시간 세기 조절 (파워미터 보면서 맞추고 그대로 프리셋 저장) ----
         live = ttk.LabelFrame(light_frame, text="실시간 세기 조절", padding=6)
-        live.grid(row=1, column=0, columnspan=7, sticky="ew", pady=(6, 2))
+        live.grid(row=1, column=0, columnspan=8, sticky="ew", pady=(6, 2))
 
         self.live_pct_var = tk.DoubleVar(value=0.0)
         self.live_scale = ttk.Scale(live, from_=0.0, to=100.0, orient="horizontal",
@@ -2023,6 +2037,8 @@ class App(tk.Tk):
         self.wl_var.trace_add("write", lambda *_: self._refresh_od_options())
         self.od_var.trace_add("write", lambda *_: self._refresh_led_presets())
         self._refresh_od_options()
+        self._apply_od_range()
+        self.od_var.trace_add("write", self._apply_od_range)
         # ⚠ 내보내기 줄을 **mid보다 먼저** side="bottom"으로 배치한다.
         # 이렇게 해야 tkinter가 이 줄의 높이를 먼저 확보하고 남은 공간을 그래프에
         # 준다. 예전에는 이 컨트롤들이 목록 옆 버튼단 안에 있어서, 세로 공간이
@@ -2127,6 +2143,102 @@ class App(tk.Tk):
             m = _NUM.search(od)
             return (float(m.group()) if m else float("inf"), od)
         return sorted(ods, key=key)
+
+    # ---------- OD별 Range I ----------
+    def _od_range(self, key):
+        """OD별 Range 표에서 이 OD(또는 다크)에 정해 둔 라벨. 없으면 None."""
+        label = (self.presets_cfg.get("od_ranges") or {}).get(key)
+        valid = list(RANGE_LABELS.values()) + ([IT_RANGE_AUTO] if key == OD_RANGE_DARK else [])
+        return label if label in valid else None
+
+    def _apply_od_range(self, *_):
+        """탭 3에서 고른 OD에 정해 둔 Range I를 탭 2에 넣는다 (정한 값이 없으면 그대로)."""
+        od = self.od_var.get().strip() or DEFAULT_OD
+        label = self._od_range(od)
+        if label is None:
+            return
+        try:
+            comps = {k: self.mvars[k]["compliance"].get()
+                     for k in ("dark_neg", "dark_pos", "photo")}
+        except Exception:  # noqa: BLE001 — 입력칸이 비어 있는 중
+            return
+        old_A = self._current_range_A()
+        # 소자 보호용으로 Range보다 낮게 둔 컴플라이언스는 기억해 둔다. 낮은 Range로
+        # 갔다가 돌아올 때 자동 상향되어 보호값이 풀리는 것을 막는다.
+        for k, c in comps.items():
+            if c < old_A * 0.95:
+                self._comp_limit[k] = c
+            elif self._comp_limit.get(k, float("inf")) <= max_compliance_for(old_A):
+                self._comp_limit.pop(k)      # 사용자가 직접 올린 경우
+        changed = label != self.range_val_var.get() or self.range_mode_var.get() == "auto"
+        if self.range_mode_var.get() == "auto":
+            self.range_mode_var.set("RI")
+        if label != self.range_val_var.get():
+            self.range_val_var.set(label)
+        cap = max_compliance_for(self._current_range_A())
+        for k, c in self._comp_limit.items():
+            if c <= cap and self.mvars[k]["compliance"].get() != c:
+                self.mvars[k]["compliance"].set(c)
+        if changed:
+            self.log(f"[설정] {od} → Range I {label} (OD별 설정)")
+
+    def _apply_it_od_range(self, *_):
+        """탭 4: 다크 모드면 다크용, 광원 모드면 고른 OD의 Range I를 넣는다."""
+        dark = self.it_mode_sel.get() == "dark"
+        label = self._od_range(OD_RANGE_DARK if dark else self.it_od_var.get())
+        if label is not None and label != self.it_range_var.get():
+            self.it_range_var.set(label)
+
+    def edit_od_ranges(self):
+        """OD마다 쓸 Range I를 한 번에 정해 두는 창 (탭 3·탭 4 공용)."""
+        top = tk.Toplevel(self)
+        top.title("OD별 Range I 설정")
+        top.transient(self)
+        top.resizable(False, False)
+        ttk.Label(top, text="OD를 고르면 여기서 정한 Range I가 자동으로 들어갑니다.",
+                  style="H2.TLabel").pack(padx=14, pady=(14, 2), anchor="w")
+        ttk.Label(top, justify="left", style="Muted.TLabel",
+                  text="· OD 값은 I-V(탭 3)와 광원 I-T(탭 4)에 함께 쓰입니다.\n"
+                       "· I-V 다크는 탭 3에서 고른 OD의 Range로 측정됩니다.\n"
+                       "· '지정 안 함'이면 OD를 바꿔도 Range가 바뀌지 않습니다."
+                  ).pack(padx=14, pady=(0, 8), anchor="w")
+        body = ttk.Frame(top)
+        body.pack(padx=14, anchor="w")
+        none = "지정 안 함"
+        saved = self.presets_cfg.get("od_ranges") or {}
+        ods = self._od_list()
+        ods += [k for k in [self.od_var.get().strip(), *saved]
+                if k and k != OD_RANGE_DARK and k not in ods]
+        picks = {}
+        for i, key in enumerate(dict.fromkeys(ods + [OD_RANGE_DARK])):
+            dark = key == OD_RANGE_DARK
+            ttk.Label(body, text="I-T 다크 모드" if dark else key, width=14).grid(
+                row=i, column=0, sticky="w", pady=2)
+            var = tk.StringVar(value=self._od_range(key) or none)
+            ttk.Combobox(body, textvariable=var, state="readonly", width=20,
+                         values=[none] + ([IT_RANGE_AUTO] if dark else [])
+                         + [RANGE_LABELS[r] for r in FIXED_RANGES_A]).grid(row=i, column=1, pady=2)
+            picks[key] = var
+
+        def save():
+            self.presets_cfg["od_ranges"] = {
+                k: v.get() for k, v in picks.items() if v.get() != none}
+            save_json(STATION_PRESETS_FILE, self.presets_cfg)
+            self.log("[설정] OD별 Range I 저장: " + (", ".join(
+                f"{'다크 I-T' if k == OD_RANGE_DARK else k}={v}"
+                for k, v in self.presets_cfg["od_ranges"].items()) or "(없음)"))
+            top.destroy()
+            self._apply_od_range()
+            self._apply_it_od_range()
+
+        btns = ttk.Frame(top)
+        btns.pack(padx=14, pady=12)
+        ttk.Button(btns, text="저장", style="Accent.TButton", command=save).pack(side="left", padx=4)
+        ttk.Button(btns, text="취소", command=top.destroy).pack(side="left", padx=4)
+        top.update_idletasks()
+        self._center_dialog(top)
+        top.grab_set()
+        top.wait_window()
 
     def _refresh_od_options(self):
         ods = self._od_list()
@@ -2925,13 +3037,15 @@ class App(tk.Tk):
             value=lu.get("range") if lu.get("range") in ranges else IT_RANGE_AUTO)
         ttk.Combobox(r0, textvariable=self.it_range_var, values=ranges, width=18,
                      state="readonly").pack(side="left", padx=(4, 0))
+        self._register_busy_widget(ttk.Button(
+            r0, text="OD별 설정", command=self.edit_od_ranges)).pack(side="left", padx=(6, 0))
 
         r1 = ttk.Frame(box)
         r1.pack(fill="x", pady=(6, 0))
         self.it_start_btn = ttk.Button(r1, text="", style="Accent.TButton",
                                        command=self._start_it)
         self._register_busy_widget(self.it_start_btn).pack(side="right")
-        self.it_dark_only_var = tk.StringVar(value=str(lu.get("dark_only_s", 120)))
+        self.it_dark_only_var = tk.StringVar(value=str(lu.get("dark_only_s", 60) if lu.get("v") == 2 else 60))
         self.it_dark_s_var = tk.StringVar(value=str(lu.get("dark_s", itc.get("dark_s", 5.0))))
         self.it_light_s_var = tk.StringVar(value=str(lu.get("light_s", itc.get("light_s", 5.0))))
 
@@ -2990,6 +3104,9 @@ class App(tk.Tk):
         self.nb.bind("<<NotebookTabChanged>>", refresh_presets, add="+")
         refresh_presets()
         on_mode()
+        self._apply_it_od_range()
+        self.it_mode_sel.trace_add("write", self._apply_it_od_range)
+        self.it_od_var.trace_add("write", self._apply_it_od_range)
 
         # ---- 내보내기 (그래프보다 먼저 bottom에 배치해야 잘리지 않는다) ----
         bar = ttk.Frame(frame)
@@ -2997,9 +3114,17 @@ class App(tk.Tk):
         self._register_busy_widget(ttk.Button(
             bar, text="I-T 엑셀 내보내기", style="Accent.TButton",
             command=self.export_it_excel)).pack(side="left")
-        ttk.Label(bar, foreground="gray",
-                  text="측정이 끝날 때마다 CSV는 자동 저장됩니다. 엑셀은 탭 3의 저장 폴더에 저장됩니다."
-                  ).pack(side="left", padx=10)
+        ttk.Label(bar, text="I-T 저장 폴더:").pack(side="left", padx=(12, 0))
+        # 탭 3과 별개로 station_config.json에 남는다. CSV와 엑셀 모두 여기에 저장한다.
+        self.it_dir_var = tk.StringVar(
+            value=self.station_cfg.get("it_export_dir") or os.path.abspath(
+                (self.it_cfg or {}).get("output_dir", IT_OUTPUT_DIR)))
+        self._register_busy_widget(ttk.Button(
+            bar, text="폴더 열기", command=self.open_it_dir)).pack(side="right", padx=2)
+        self._register_busy_widget(ttk.Button(
+            bar, text="폴더 선택...", command=self.choose_it_dir)).pack(side="right", padx=2)
+        ttk.Entry(bar, textvariable=self.it_dir_var, state="readonly").pack(
+            side="left", fill="x", expand=True, padx=4)
 
         # ---- 목록 | 그래프 | 로그 ----
         mid = ttk.PanedWindow(frame, orient="horizontal")
@@ -3047,12 +3172,48 @@ class App(tk.Tk):
         mid.add(gf, weight=2)
 
     # ---------- I-T 세션·목록 ----------
+    def choose_it_dir(self):
+        cur = self.it_dir_var.get()
+        d = filedialog.askdirectory(
+            parent=self, title="I-T 측정 결과를 저장할 폴더 선택",
+            initialdir=cur if os.path.isdir(cur) else os.path.abspath("."))
+        if not d:
+            return
+        d = os.path.normpath(d)
+        self.it_dir_var.set(d)
+        self.station_cfg["it_export_dir"] = d
+        save_json(STATION_CONFIG_FILE, self.station_cfg)
+        self.log(f"[I-T] 저장 폴더 지정: {d}")
+        if self.it_session is not None:
+            if self.it_session.traces:
+                self.log("    지금 세션의 CSV는 기존 폴더에 계속 저장됩니다. "
+                         "'새 I-T 세션 시작'을 누르면 새 폴더를 씁니다")
+            else:
+                self.it_session = None      # 빈 세션이면 다음 측정 때 새 폴더에 다시 만든다
+                self.it_session_lbl.config(
+                    text="I-T 세션: (없음, 측정하면 자동으로 만들어짐)")
+
+    def open_it_dir(self):
+        d = self.it_dir_var.get()
+        if not os.path.isdir(d):
+            messagebox.showinfo("폴더 없음", f"아직 만들어지지 않은 폴더입니다:\n{d}")
+            return
+        os.startfile(d)
+
     def start_it_session(self):
+        """새 세션을 만든다. 저장 폴더를 쓸 수 없으면 알리고 False를 돌려준다."""
         name = self.sample_name_var.get().strip() or "Sample"
-        self.it_session = ITSession(name, (self.it_cfg or {}).get("output_dir", IT_OUTPUT_DIR))
+        try:
+            self.it_session = ITSession(name, self.it_dir_var.get())
+        except OSError as e:
+            messagebox.showerror("저장 폴더 오류",
+                                 f"I-T 저장 폴더를 쓸 수 없습니다:\n{self.it_dir_var.get()}\n\n{e}\n\n"
+                                 "'폴더 선택...'으로 다시 지정하세요.")
+            return False
         self.it_session_lbl.config(text=f"I-T 세션: {os.path.basename(self.it_session.dir)}")
         self.log(f"[I-T 세션] 시작: {self.it_session.dir}")
         self._refresh_it_list()
+        return True
 
     def _refresh_it_list(self):
         self.it_tree.delete(*self.it_tree.get_children())
@@ -3102,7 +3263,7 @@ class App(tk.Tk):
             messagebox.showinfo("내보낼 데이터 없음", "이 세션에 저장된 I-T 측정이 없습니다.")
             return
         try:
-            out = self.export_dir_var.get().strip() or "."
+            out = self.it_dir_var.get()
             os.makedirs(out, exist_ok=True)
             path = self.it_session.export_excel(out, self.sample_name_var.get().strip())
         except Exception as e:  # noqa: BLE001
@@ -3238,14 +3399,15 @@ class App(tk.Tk):
             messagebox.showwarning("I-T 측정", str(e))
             return
         self._save_last_used_it()
-        if self.it_session is None:
-            self.start_it_session()
+        if self.it_session is None and not self.start_it_session():
+            return
         p["session"] = self.it_session
         self._run_worker(self._measure_it, p, what="다크 I-T" if dark_only else "광원 I-T")
         self._redraw_it_plot()
 
     def _save_last_used_it(self):
         self.presets_cfg["last_used_it"] = {
+            "v": 2,
             "mode": self.it_mode_sel.get(), "bias": self.it_bias_var.get(),
             "interval": self.it_interval_var.get(), "range": self.it_range_var.get(),
             "dark_only_s": self.it_dark_only_var.get(), "dark_s": self.it_dark_s_var.get(),
