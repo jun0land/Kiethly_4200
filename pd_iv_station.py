@@ -345,7 +345,8 @@ class Keithley4200:
         self.dll.GetKXCISpollByte_C(ctypes.byref(spb), ctypes.byref(sock_err))
         return spb.value
 
-    def wait_done(self, poll_s=0.2, max_wait_s=120, on_tick=None, should_abort=None):
+    def wait_done(self, poll_s=0.2, max_wait_s=120, on_tick=None, should_abort=None,
+                  warn_first=True):
         """측정 완료(Data Ready)를 기다린다.
 
         should_abort: 매 폴링마다 호출되는 함수. True를 돌려주면 장비에 중단
@@ -369,7 +370,7 @@ class Keithley4200:
                 # 트리거 직후 첫 폴링에서 이미 완료로 나오는 건 물리적으로
                 # 이상하다(스윕에 최소한의 시간은 걸린다). BC로 비트를 지웠는데도
                 # 이러면 장비가 명령을 안 받았거나 이전 데이터가 남은 것.
-                if first_poll:
+                if first_poll and warn_first:
                     self.log("    ⚠ 트리거 직후 첫 조회에서 이미 'Data Ready' — 측정이 실제로 "
                             "수행되지 않았거나 이전 데이터일 수 있습니다(스윕 설정/채널 정의 확인)")
                 self._last_wait_s = time.time() - t0
@@ -522,6 +523,12 @@ class Keithley4200:
     def fetch(self, name):
         return self._fetch(name)
 
+    def read_point(self, name, index):
+        """측정이 도는 중에 index번째 점 하나를 읽는다 (매뉴얼 RD 명령).
+        0.0이면 아직 재지 않은 점, None이면 숫자가 아닌 응답이다."""
+        m = _NUM.search(self._raw_send(f"RD '{name}',{index}"))
+        return float(m.group()) if m else None
+
     def close(self):
         if not self.dry and self.dll:
             self.dll.CloseKXCIConnection_C()
@@ -650,6 +657,74 @@ def save_csv(path, header, rows):
         w = csv.writer(f)
         w.writerow(header)
         w.writerows(rows)
+
+
+IT_RANGE_AUTO = "자동 (2초 미리 재기)"
+IT_AUTO_RANGE_MIN_A = 1e-7   # 프리앰프가 없어도 되는 최저 Range
+IT_MAX_READS = 4096          # KXCI NR 명령 상한
+IT_COLORS = ["#000000", "#D00000", "#0050D0", "#008000", "#A000A0",
+             "#008080", "#806000", "#6A5ACD"]
+
+
+class ITSession:
+    """I-T 측정 묶음. 측정이 끝날 때마다 CSV로 바로 저장한다."""
+
+    def __init__(self, sample_name, base_dir):
+        self.sample_name = sample_name
+        stamp = datetime.now().strftime("%y%m%d_%H%M%S")
+        self.dir = os.path.join(base_dir, f"{safe_filename(sample_name)}_IT_{stamp}")
+        os.makedirs(self.dir, exist_ok=True)
+        self.traces = []
+        self._next = 1      # 삭제 후에도 파일 번호가 겹치지 않도록 계속 증가
+
+    def add_trace(self, label, range_A, data, events, info):
+        base = os.path.join(self.dir, f"it_{self._next:02d}_{safe_filename(label)}")
+        self._next += 1
+        rec = {"label": label, "range_i_str": format_range_i(range_A), "data": data,
+               "events": events, "info": info,
+               "csv_path": base + ".csv", "events_path": base + "_events.csv"}
+        t_head = "Time (s)" if info["time_source"] == "instrument" else "Time (s, estimated)"
+        save_csv(rec["csv_path"], [t_head, "Current (A)", "Status"], data)
+        save_csv(rec["events_path"], ["Elapsed (s)", "Segment"], events)
+        self.traces.append(rec)
+        self._save_meta()
+        return rec
+
+    def remove_at(self, idx):
+        rec = self.traces.pop(idx)
+        for path in (rec["csv_path"], rec["events_path"]):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        self._save_meta()
+
+    def _save_meta(self):
+        save_json(os.path.join(self.dir, "session.json"), {
+            "sample_name": self.sample_name,
+            "traces": [{"label": t["label"], "range_i_str": t["range_i_str"],
+                        "csv_path": t["csv_path"], **t["info"]} for t in self.traces]})
+
+    def export_excel(self, out_dir, sample_name=None):
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Summary"
+        ws.append(["Sheet", "Label", "Range I", "Bias (V)", "Interval (s)", "Time source"])
+        for k, t in enumerate(self.traces, 1):
+            i = t["info"]
+            ws.append([f"IT{k}", t["label"], t["range_i_str"], i["bias_V"],
+                       i["interval_s"], i["time_source"]])
+            s = wb.create_sheet(f"IT{k}")
+            s.append(["Time (s)", "Current (A)", "Status", None, "Elapsed (s)", "Segment"])
+            for r, d in enumerate(t["data"]):
+                e = t["events"][r] if r < len(t["events"]) else (None, None)
+                s.append([d[0], d[1], d[2], None, e[0], e[1]])
+        stamp = datetime.now().strftime("%y%m%d_%H%M%S")
+        path = os.path.join(out_dir, f"({safe_filename(sample_name or self.sample_name)})"
+                                     f"_IT_{stamp}.xlsx")
+        wb.save(path)
+        return path
 
 
 class Session:
@@ -981,14 +1056,12 @@ HELP_TEXT = """\
     - 브래킷 코드(예: dd4)는 분석 앱(pd_app)이 트레이스 라벨을 복원하는 데
       쓰는 코드다. 라벨을 바꾸거나 순서를 바꾸면 자동으로 다시 계산된다.
 
-  [4. I-T 측정] — 시간에 따른 전류(암전류→광전류→암전류…) 측정. 파장과
-    OD(ND필터)를 고르면 그 조합에 탭3(또는 bioled_controller.py)에서
-    등록해둔 세기 프리셋을 낮은 세기부터 자동으로 순서대로 사용한다 —
-    프리셋이 N개면 dark를 N+1번, light를 N번 자동으로 반복한다(설정을
-    따로 또 입력할 필요 없음). OD 드롭다운에는 그 파장에 실제로 프리셋이
-    등록된 OD만 나타난다 — 안 보이면 탭3에서 그 파장·OD로 먼저 등록할 것.
-    아직 실기로 한 번도 돌려보지 않은 탭이다 — 처음 쓸 때는 꼭 Dry-run으로
-    먼저 흐름을 확인할 것.
+  [4. I-T 측정] — 시간에 따른 전류 측정.
+    · 다크만: 측정 시간(예: 120초)을 넣고 시작. 광원은 한 번도 켜지 않는다.
+    · 광원 켜고 끄기 반복: 파장·OD에 등록한 세기 프리셋을 낮은 것부터 사용.
+      Range를 '자동'으로 두면 시작 전에 가장 강한 세기를 약 3초 켠다.
+    · 측정이 끝나면 CSV가 자동 저장되고 그래프에 겹쳐 그려진다.
+    · 새 소자를 잴 때는 '새 I-T 세션 시작'을 누른다.
 
 
 4. 로그 읽는 법
@@ -1038,6 +1111,9 @@ class App(tk.Tk):
         self.smu = None          # Keithley4200
         self.led = None          # BioLED
         self.session = None      # Session
+        self.it_session = None   # ITSession (탭 4)
+        self._it_live = None     # I-T 측정 중 실시간으로 그릴 점
+        self._it_live_total = 0.0
         # Dry-run 상태를 껐다 켰다 했는데 앱을 재시작하면 기본값(True)으로
         # 되돌아가서 "분명 껐는데 왜 로그가 dry-run 형태로 나오지" 하고 혼란을
         # 겪을 수 있다 — station_config.json에 저장해 재시작해도 유지되게 함.
@@ -1092,7 +1168,7 @@ class App(tk.Tk):
         try:
             while True:
                 msg = self.q.get_nowait()
-                for box in (self.log_text, self.run_log_text):
+                for box in (self.log_text, self.run_log_text, self.it_log_text):
                     box.insert("end", msg + "\n")
                     box.see("end")
         except queue.Empty:
@@ -1143,19 +1219,22 @@ class App(tk.Tk):
                 w.state(["disabled"] if busy else ["!disabled"])
             except Exception:  # noqa: BLE001 — 파괴된 위젯 등
                 pass
-        # 중단 버튼만 반대로 — 측정 중에 눌러야 하는 버튼이다
-        try:
-            self.abort_btn.state(["!disabled"] if busy else ["disabled"])
-        except Exception:  # noqa: BLE001
-            pass
-        if busy:
-            self.busy_lbl.config(text=f"● 측정 중… {what}".rstrip(),
-                                 background="#fff3cd", foreground="#7a5b00")
-        else:
-            # 빈 문자열은 tk가 색 이름으로 해석해 오류를 낸다 — 생성 시점의
-            # 기본 배경색을 기억해뒀다가 그 값으로 되돌린다.
-            self.busy_lbl.config(text="○ 대기", background=self._busy_lbl_bg,
-                                 foreground="#666")
+        # 중단 버튼만 반대로 — 측정 중에 눌러야 하는 버튼이다 (탭 3, 탭 4)
+        for btn in (self.abort_btn, self.it_abort_btn):
+            try:
+                btn.state(["!disabled"] if busy and not self._abort_evt.is_set()
+                          else ["disabled"])
+            except Exception:  # noqa: BLE001
+                pass
+        for lbl in (self.busy_lbl, self.it_busy_lbl):
+            if busy:
+                lbl.config(text=f"● 측정 중… {what}".rstrip(),
+                           background="#fff3cd", foreground="#7a5b00")
+            else:
+                # 빈 문자열은 tk가 색 이름으로 해석해 오류를 낸다 — 생성 시점의
+                # 기본 배경색을 기억해뒀다가 그 값으로 되돌린다.
+                lbl.config(text="○ 대기", background=self._busy_lbl_bg,
+                           foreground="#666")
 
     def abort_measurement(self):
         """진행 중인 측정을 중단한다.
@@ -1175,6 +1254,7 @@ class App(tk.Tk):
         self._abort_evt.set()
         self.log("■ 측정 중단 요청 — 안전한 지점에서 정지합니다…")
         self.abort_btn.state(["disabled"])   # 중복 클릭 방지
+        self.it_abort_btn.state(["disabled"])
 
     def _run_worker(self, fn, *args, what=""):
         if self.busy:
@@ -1261,11 +1341,11 @@ class App(tk.Tk):
         self.log_text.pack(side="left", fill="both", expand=True)
         paned.add(bottom, weight=1)
         self._log_paned, self._log_bottom = paned, bottom
-        self.nb.bind("<<NotebookTabChanged>>", self._place_log)
+        self.nb.bind("<<NotebookTabChanged>>", self._place_log, add="+")
 
     def _place_log(self, _event=None):
-        """탭 3이면 하단 로그를 숨기고, 다른 탭이면 다시 보인다."""
-        on_run = self.nb.select() == str(self._run_tab)
+        """탭 3·4이면 하단 로그를 숨기고, 다른 탭이면 다시 보인다."""
+        on_run = self.nb.select() in (str(self._run_tab), str(self._it_tab))
         shown = str(self._log_bottom) in self._log_paned.panes()
         if on_run and shown:
             self._log_paned.forget(self._log_bottom)
@@ -2793,195 +2873,584 @@ class App(tk.Tk):
     def _build_tab_it(self):
         frame = ttk.Frame(self.nb, padding=10)
         self.nb.add(frame, text="4. I-T 측정")
-
+        self._it_tab = frame
+        lu = self.presets_cfg.get("last_used_it")
+        lu = lu if isinstance(lu, dict) else {}
         itc = (self.it_cfg or {}).get("it", {})
 
+        # ---- 세션 줄 ----
         top = ttk.Frame(frame)
         top.pack(fill="x")
-        ttk.Label(top, text="파장(브래킷 코드)").grid(row=0, column=0, sticky="w")
+        ttk.Label(top, text="샘플명").pack(side="left")
+        ttk.Entry(top, textvariable=self.sample_name_var, width=20).pack(side="left", padx=4)
+        self._register_busy_widget(ttk.Button(
+            top, text="새 I-T 세션 시작", style="Accent.TButton",
+            command=self.start_it_session)).pack(side="left", padx=6)
+        self.it_session_lbl = ttk.Label(top, text="I-T 세션: (없음, 측정하면 자동으로 만들어짐)")
+        self.it_session_lbl.pack(side="left", padx=10)
+        self.it_abort_btn = ttk.Button(top, text="■ 측정 중단", command=self.abort_measurement)
+        self.it_abort_btn.pack(side="right")
+        self.it_abort_btn.state(["disabled"])
+        self.it_busy_lbl = tk.Label(frame, text="○ 대기", anchor="w",
+                                    font=("", 9, "bold"), fg="#666")
+        self.it_busy_lbl.pack(fill="x", pady=(4, 0))
+
+        # ---- 측정 조건 ----
+        box = ttk.LabelFrame(frame, text="I-T 측정 조건", padding=8)
+        box.pack(fill="x", pady=(4, 4))
+        r0 = ttk.Frame(box)
+        r0.pack(fill="x")
+        self.it_mode_sel = tk.StringVar(
+            value=lu.get("mode") if lu.get("mode") in ("dark", "light") else "dark")
+        ttk.Radiobutton(r0, text="다크만 (광원을 켜지 않음)", value="dark",
+                        variable=self.it_mode_sel).pack(side="left")
+        ttk.Radiobutton(r0, text="광원 켜고 끄기 반복", value="light",
+                        variable=self.it_mode_sel).pack(side="left", padx=(12, 20))
+
+        def field(parent, text, var, width=7):
+            ttk.Label(parent, text=text).pack(side="left")
+            ttk.Entry(parent, textvariable=var, width=width).pack(side="left", padx=(4, 12))
+
+        self.it_bias_var = tk.StringVar(value=str(lu.get("bias", itc.get("bias_V", -1.0))))
+        self.it_interval_var = tk.StringVar(value=str(lu.get("interval", 0.1)))
+        field(r0, "Bias(V)", self.it_bias_var)
+        field(r0, "측정 간격(s)", self.it_interval_var)
+        ttk.Label(r0, text="Range I").pack(side="left")
+        ranges = [IT_RANGE_AUTO] + [RANGE_LABELS[r] for r in FIXED_RANGES_A]
+        self.it_range_var = tk.StringVar(
+            value=lu.get("range") if lu.get("range") in ranges else IT_RANGE_AUTO)
+        ttk.Combobox(r0, textvariable=self.it_range_var, values=ranges, width=18,
+                     state="readonly").pack(side="left", padx=(4, 0))
+
+        r1 = ttk.Frame(box)
+        r1.pack(fill="x", pady=(6, 0))
+        self.it_start_btn = ttk.Button(r1, text="", style="Accent.TButton",
+                                       command=self._start_it)
+        self._register_busy_widget(self.it_start_btn).pack(side="right")
+        self.it_dark_only_var = tk.StringVar(value=str(lu.get("dark_only_s", 120)))
+        self.it_dark_s_var = tk.StringVar(value=str(lu.get("dark_s", itc.get("dark_s", 5.0))))
+        self.it_light_s_var = tk.StringVar(value=str(lu.get("light_s", itc.get("light_s", 5.0))))
+
+        # 다크 모드: 측정 시간만. 파장·OD·세기 항목은 아예 보이지 않는다.
+        dark_row = ttk.Frame(r1)
+        field(dark_row, "다크 측정 시간(s)", self.it_dark_only_var, 8)
+        ttk.Label(dark_row, foreground="gray",
+                  text="측정 전에 모든 광원을 끄고, 끝날 때까지 켜지 않습니다."
+                  ).pack(side="left")
+
+        light_row = ttk.Frame(r1)
+        ttk.Label(light_row, text="파장").pack(side="left")
         self.it_wl_var = tk.StringVar(value=WL_DISPLAY[WAVELENGTHS[0]])
-        wl_cb = ttk.Combobox(top, textvariable=self.it_wl_var,
+        wl_cb = ttk.Combobox(light_row, textvariable=self.it_wl_var,
                              values=[WL_DISPLAY[wl] for wl in WAVELENGTHS],
                              width=10, state="readonly")
-        wl_cb.grid(row=0, column=1, padx=4)
-
-        ttk.Label(top, text="OD(ND필터)").grid(row=0, column=2, sticky="w")
+        wl_cb.pack(side="left", padx=(4, 12))
+        ttk.Label(light_row, text="OD(ND필터)").pack(side="left")
         self.it_od_var = tk.StringVar(value=DEFAULT_OD)
-        it_od_combo = ttk.Combobox(top, textvariable=self.it_od_var, width=8, state="readonly")
-        it_od_combo.grid(row=0, column=3, padx=4)
+        od_cb = ttk.Combobox(light_row, textvariable=self.it_od_var, width=7, state="readonly",
+                             values=self._od_list())
+        od_cb.pack(side="left", padx=(4, 12))
+        # 탭 3에서 새 OD를 등록한 뒤에도 목록이 최신이도록, 펼칠 때마다 다시 읽는다
+        od_cb.config(postcommand=lambda: od_cb.config(values=self._od_list()))
+        field(light_row, "꺼짐(s)", self.it_dark_s_var, 6)
+        field(light_row, "켜짐(s)", self.it_light_s_var, 6)
+        self.it_presets_lbl = ttk.Label(box, text="", foreground="#555")
 
-        self.it_presets_lbl = ttk.Label(top, text="", foreground="#555", wraplength=600, justify="left")
-        self.it_presets_lbl.grid(row=0, column=4, columnspan=3, sticky="w", padx=8)
-
-        def refresh_presets_preview(*_):
+        def refresh_presets(*_):
             wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
             od = self.it_od_var.get().strip() or DEFAULT_OD
-            presets = sorted(self.led_presets.get(wl, {}).get(od, []), key=lambda p: p["percent"])
-            if not presets:
-                self.it_presets_lbl.config(
-                    text=f"⚠ {PRETTY_LABEL[wl]} · {od}에 등록된 세기 프리셋이 없습니다 — "
-                        "탭3 '+ 프리셋 추가'로 먼저 등록하세요.")
+            ps = sorted(self.led_presets.get(wl, {}).get(od, []), key=lambda p: p["percent"])
+            if ps:
+                txt = (f"사용할 세기(낮은 순): {', '.join(str(p['percent']) + '%' for p in ps)}"
+                       f"  →  꺼짐 {len(ps) + 1}번, 켜짐 {len(ps)}번")
             else:
-                n = len(presets)
-                pct_list = ", ".join(f"{p['percent']}%" for p in presets)
-                self.it_presets_lbl.config(
-                    text=f"등록된 프리셋 {n}개(낮은 세기 순): {pct_list}\n"
-                        f"→ dark {n + 1}번 · light {n}번 자동 반복")
+                txt = (f"⚠ {PRETTY_LABEL[wl]} · {od}에 등록된 세기 프리셋이 없습니다. "
+                       "탭 3에서 먼저 등록하세요.")
+            self.it_presets_lbl.config(text=txt)
 
-        def refresh_it_od_options(*_):
-            ods = self._od_list()
-            it_od_combo.config(values=ods)
-            if self.it_od_var.get() not in ods:
-                self.it_od_var.set(ods[0])
-            refresh_presets_preview()
+        def on_mode(*_):
+            dark = self.it_mode_sel.get() == "dark"
+            light_row.pack_forget()
+            dark_row.pack_forget()
+            self.it_presets_lbl.pack_forget()
+            if dark:
+                dark_row.pack(side="left")
+            else:
+                light_row.pack(side="left")
+                self.it_presets_lbl.pack(anchor="w", pady=(4, 0))
+            self.it_start_btn.config(text="다크 I-T 측정 시작" if dark else "광원 I-T 측정 시작")
 
-        wl_cb.bind("<<ComboboxSelected>>", refresh_it_od_options)
-        it_od_combo.bind("<<ComboboxSelected>>", refresh_presets_preview)
-        # 탭 3에서 새 OD를 등록한 뒤에도 목록이 최신이도록, 펼칠 때마다 다시 읽는다
-        it_od_combo.config(postcommand=lambda: it_od_combo.config(values=self._od_list()))
-        # <<ComboboxSelected>>는 실제 마우스 선택에서만 뜬다 — 프로그램에서
-        # .set()으로 값을 바꾸는 경우까지 확실히 반영되도록 trace도 같이 건다.
-        self.it_od_var.trace_add("write", lambda *_: refresh_presets_preview())
-        refresh_it_od_options()
-        # 탭3에서 프리셋을 새로 추가했을 수도 있으니 이 탭이 눈에 보일 때마다 새로고침
-        self.nb.bind("<<NotebookTabChanged>>", lambda e: refresh_it_od_options())
+        self.it_mode_sel.trace_add("write", on_mode)
+        self.it_wl_var.trace_add("write", refresh_presets)
+        self.it_od_var.trace_add("write", refresh_presets)
+        self.nb.bind("<<NotebookTabChanged>>", refresh_presets, add="+")
+        refresh_presets()
+        on_mode()
 
-        ttk.Label(top, text="Bias(V)").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        self.it_bias_var = tk.DoubleVar(value=itc.get("bias_V", -1.0))
-        ttk.Entry(top, textvariable=self.it_bias_var, width=8).grid(row=1, column=1, pady=(6, 0))
-        ttk.Label(top, text="Dark 길이(s)").grid(row=1, column=2, sticky="w", pady=(6, 0))
-        self.it_dark_s_var = tk.DoubleVar(value=itc.get("dark_s", 5.0))
-        ttk.Entry(top, textvariable=self.it_dark_s_var, width=8).grid(row=1, column=3, pady=(6, 0))
-        ttk.Label(top, text="Light 길이(s)").grid(row=1, column=4, sticky="w", pady=(6, 0))
-        self.it_light_s_var = tk.DoubleVar(value=itc.get("light_s", 5.0))
-        ttk.Entry(top, textvariable=self.it_light_s_var, width=8).grid(row=1, column=5, pady=(6, 0))
-
+        # ---- 내보내기 (그래프보다 먼저 bottom에 배치해야 잘리지 않는다) ----
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x", side="bottom", pady=(4, 0))
         self._register_busy_widget(ttk.Button(
-            frame, text="I-T 측정 시작", style="Accent.TButton",
-            command=lambda: self._run_worker(self._measure_it, what="I-T"))
-        ).pack(anchor="w", pady=12)
-        ttk.Label(frame, text="시퀀스: dark → (가장 약한 세기) → dark → ... → (가장 강한 세기) → dark(끝). "
-                              "세기는 탭3/BioLED Controller에 등록된 프리셋을 낮은 것부터 순서대로 사용. "
-                              "Range I는 이 파장의 프리셋 세트 전체(dark 포함)에 고정.",
-                 foreground="gray", wraplength=800).pack(anchor="w")
+            bar, text="I-T 엑셀 내보내기", style="Accent.TButton",
+            command=self.export_it_excel)).pack(side="left")
+        ttk.Label(bar, foreground="gray",
+                  text="측정이 끝날 때마다 CSV는 자동 저장됩니다. 엑셀은 탭 3의 저장 폴더에 저장됩니다."
+                  ).pack(side="left", padx=10)
 
-    def _measure_it(self):
-        if self.smu is None:
-            raise RuntimeError("먼저 Keithley를 연결하세요.")
+        # ---- 목록 | 그래프 | 로그 ----
+        mid = ttk.PanedWindow(frame, orient="horizontal")
+        mid.pack(fill="both", expand=True, pady=(4, 0))
+        lf = ttk.LabelFrame(mid, text="I-T 측정 목록", padding=6)
+        btns = ttk.Frame(lf)
+        btns.pack(side="bottom", fill="x", pady=(4, 0))
+        ttk.Button(btns, text="보기/숨기기", command=self._it_toggle_selected).pack(side="left")
+        self._register_busy_widget(ttk.Button(
+            btns, text="선택 삭제", command=self._it_delete_selected)).pack(side="left", padx=4)
+        self.it_tree = ttk.Treeview(lf, columns=("show", "label", "range"),
+                                    show="headings", height=5)
+        for col, text, width, stretch in (("show", "그래프", 50, False),
+                                          ("label", "라벨", 160, True),
+                                          ("range", "Range I", 70, False)):
+            self.it_tree.heading(col, text=text)
+            self.it_tree.column(col, width=width, stretch=stretch)
+        self.it_tree.pack(fill="both", expand=True)
+        self.it_tree.bind("<Button-1>", self._on_it_tree_click)
+
+        pf = ttk.LabelFrame(mid, text="I-T 그래프", padding=4)
+        opts = ttk.Frame(pf)
+        opts.pack(fill="x")
+        self.it_log_scale = tk.BooleanVar(value=bool(lu.get("log_scale", False)))
+        ttk.Checkbutton(opts, text="|I| 로그 스케일", variable=self.it_log_scale,
+                        command=self._redraw_it_plot).pack(side="left")
+        self.it_live_var = tk.BooleanVar(value=bool(lu.get("live", True)))
+        ttk.Checkbutton(opts, text="측정 중 실시간 표시", variable=self.it_live_var
+                        ).pack(side="left", padx=12)
+        sc = self.theme.get("scale", 1.0)
+        self.it_canvas = tk.Canvas(pf, width=int(440 * sc), height=int(260 * sc),
+                                   background="white", highlightthickness=1,
+                                   highlightbackground="#ccc")
+        self.it_canvas.pack(fill="both", expand=True)
+        self.it_canvas.bind("<Configure>", lambda e: self._redraw_it_plot())
+
+        gf = ttk.LabelFrame(mid, text="로그", padding=4)
+        sb = ttk.Scrollbar(gf, orient="vertical")
+        self.it_log_text = tk.Text(gf, width=34, height=5, wrap="word", yscrollcommand=sb.set)
+        sb.config(command=self.it_log_text.yview)
+        sb.pack(side="right", fill="y")
+        self.it_log_text.pack(side="left", fill="both", expand=True)
+        mid.add(lf, weight=1)
+        mid.add(pf, weight=3)
+        mid.add(gf, weight=2)
+
+    # ---------- I-T 세션·목록 ----------
+    def start_it_session(self):
+        name = self.sample_name_var.get().strip() or "Sample"
+        self.it_session = ITSession(name, (self.it_cfg or {}).get("output_dir", IT_OUTPUT_DIR))
+        self.it_session_lbl.config(text=f"I-T 세션: {os.path.basename(self.it_session.dir)}")
+        self.log(f"[I-T 세션] 시작: {self.it_session.dir}")
+        self._refresh_it_list()
+
+    def _refresh_it_list(self):
+        self.it_tree.delete(*self.it_tree.get_children())
+        for t in (self.it_session.traces if self.it_session else []):
+            self.it_tree.insert("", "end", values=(
+                "☐" if t.get("hidden") else "☑", t["label"], t["range_i_str"]))
+        self._redraw_it_plot()
+
+    def _it_selected(self):
+        sel = self.it_tree.selection()
+        if not sel or not self.it_session:
+            messagebox.showinfo("선택 없음", "I-T 측정 목록에서 항목을 먼저 선택하세요.")
+            return None
+        return self.it_tree.index(sel[0])
+
+    def _it_toggle(self, idx):
+        t = self.it_session.traces[idx]
+        t["hidden"] = not t.get("hidden", False)
+        self._refresh_it_list()
+        self.it_tree.selection_set(self.it_tree.get_children()[idx])
+
+    def _on_it_tree_click(self, event):
+        row = self.it_tree.identify_row(event.y)
+        if row and self.it_session and self.it_tree.identify_column(event.x) == "#1":
+            self._it_toggle(self.it_tree.index(row))
+            return "break"
+
+    def _it_toggle_selected(self):
+        idx = self._it_selected()
+        if idx is not None:
+            self._it_toggle(idx)
+
+    def _it_delete_selected(self):
+        idx = self._it_selected()
+        if idx is None:
+            return
+        label = self.it_session.traces[idx]["label"]
+        if not messagebox.askyesno("선택 삭제", f"'{label}' 측정을 삭제할까요?\n"
+                                   "저장된 CSV도 함께 지워집니다.", default="no"):
+            return
+        self.it_session.remove_at(idx)
+        self.log(f"[I-T] 삭제: {label}")
+        self._refresh_it_list()
+
+    def export_it_excel(self):
+        if not self.it_session or not self.it_session.traces:
+            messagebox.showinfo("내보낼 데이터 없음", "이 세션에 저장된 I-T 측정이 없습니다.")
+            return
+        try:
+            out = self.export_dir_var.get().strip() or "."
+            os.makedirs(out, exist_ok=True)
+            path = self.it_session.export_excel(out, self.sample_name_var.get().strip())
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("내보내기 실패", str(e))
+            return
+        self.log(f"[I-T] 엑셀 저장: {path}")
+        messagebox.showinfo("내보내기 완료", path)
+
+    # ---------- I-T 그래프 ----------
+    def _redraw_it_plot(self):
+        c = self.it_canvas
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        if w <= 1 or h <= 1:
+            w, h = int(c.cget("width")), int(c.cget("height"))
+        curves = []
+        for k, t in enumerate(self.it_session.traces if self.it_session else []):
+            if not t.get("hidden") and t["data"]:
+                curves.append((t["label"], IT_COLORS[k % len(IT_COLORS)], t["data"]))
+        live = list(self._it_live or [])
+        if live:
+            curves.append(("측정 중", "#FF8000", live))
+        if not curves:
+            c.create_text(w // 2, h // 2, fill="gray", justify="center",
+                          text="측정 중입니다. 데이터를 기다리고 있습니다." if self.busy
+                          else "표시할 I-T 측정이 없습니다")
+            return
+        log = self.it_log_scale.get()
+        ts = [p[0] for _, _, d in curves for p in d]
+        ys = [p[1] for _, _, d in curves for p in d if math.isfinite(p[1])]
+        if not ys:
+            c.create_text(w // 2, h // 2, text="전류 값을 읽을 수 없습니다", fill="gray")
+            return
+        t0, t1 = min(0.0, min(ts)), max(ts)
+        if live:
+            t1 = max(t1, self._it_live_total)
+        if t1 <= t0:
+            t1 = t0 + 1.0
+        if log:
+            nz = [abs(y) for y in ys if y != 0] or [1e-12, 1e-6]
+            lo = math.floor(math.log10(min(nz)))
+            hi = max(math.ceil(math.log10(max(nz))), lo + 1)
+            ticks = [(d, f"1e{d}") for d in range(lo, hi + 1)]
+        else:
+            lo, hi = min(ys), max(ys)
+            pad = (hi - lo) * 0.08 or abs(hi) * 0.1 or 1e-12
+            lo, hi = lo - pad, hi + pad
+            ticks = [(lo + (hi - lo) * k / 5, f"{lo + (hi - lo) * k / 5:.3g}") for k in range(6)]
+
+        font = self.theme.get("plot", "")
+        ml, mr, mt, mb = 72, 14, 12, 38
+        pw, ph = max(w - ml - mr, 10), max(h - mt - mb, 10)
+
+        def xy(t, y):
+            if log:
+                y = math.log10(abs(y)) if y else lo
+            y = min(max(y, lo), hi)
+            return ml + (t - t0) / (t1 - t0) * pw, mt + (1 - (y - lo) / (hi - lo)) * ph
+
+        for v, text in ticks:
+            y = mt + (1 - (v - lo) / (hi - lo)) * ph
+            c.create_line(ml, y, ml + pw, y, fill="#eee")
+            c.create_text(ml - 5, y, text=text, anchor="e", font=(font, 8))
+        for k in range(7):
+            x = ml + pw * k / 6
+            c.create_line(x, mt, x, mt + ph, fill="#eee")
+            c.create_text(x, mt + ph + 10, text=f"{t0 + (t1 - t0) * k / 6:.4g}", font=(font, 8))
+        c.create_rectangle(ml, mt, ml + pw, mt + ph, outline="#999")
+        c.create_text(ml + pw / 2, h - 9, text="Time (s)", font=(font, 9))
+        c.create_text(9, mt + ph / 2, text="|I| (A)" if log else "Current (A)",
+                      angle=90, font=(font, 9))
+        for n, (label, color, data) in enumerate(curves):
+            pts = []
+            # 화면 표시만 솎는다. 저장 데이터는 전체 점을 그대로 유지한다.
+            for t, y, *_ in data[::max(1, len(data) // 2000)]:
+                if math.isfinite(y):
+                    pts.extend(xy(t, y))
+            if len(pts) >= 4:
+                c.create_line(*pts, fill=color, width=1.6)
+            elif pts:
+                c.create_oval(pts[0] - 2, pts[1] - 2, pts[0] + 2, pts[1] + 2,
+                              fill=color, outline=color)
+            c.create_text(ml + pw - 6, mt + 10 + n * 14, text=label, anchor="e",
+                          fill=color, font=(font, 8, "bold"))
+
+    # ---------- I-T 측정 ----------
+    def _start_it(self):
+        """입력값을 메인 스레드에서 읽고 검사한 뒤 측정 스레드를 시작한다."""
+        if self.busy:
+            return
+        dark_only = self.it_mode_sel.get() == "dark"
+        try:
+            p = {"dark_only": dark_only}
+            fields = [("bias", self.it_bias_var, "Bias"),
+                      ("interval", self.it_interval_var, "측정 간격")]
+            if dark_only:
+                fields.append(("dark_s", self.it_dark_only_var, "다크 측정 시간"))
+            else:
+                fields += [("dark_s", self.it_dark_s_var, "꺼짐 시간"),
+                           ("light_s", self.it_light_s_var, "켜짐 시간")]
+            for key, var, name in fields:
+                try:
+                    p[key] = float(var.get())
+                except ValueError:
+                    raise ValueError(f"{name} 칸에 숫자를 입력하세요.") from None
+                if not math.isfinite(p[key]) or (key != "bias" and p[key] <= 0):
+                    raise ValueError(f"{name}은(는) 0보다 커야 합니다.")
+            if not 0.01 <= p["interval"] <= 10:
+                raise ValueError("측정 간격은 0.01~10초여야 합니다.")
+            if self.smu is None:
+                raise ValueError("먼저 Keithley를 연결하세요.")
+            rng = self.it_range_var.get()
+            p["range_A"] = next((r for r in FIXED_RANGES_A if RANGE_LABELS[r] == rng), None)
+            p["live"] = self.it_live_var.get()
+            p["chans"] = self._collect_smu_channels()
+            p["ms"] = self._collect_measure_settings()
+            sweep = self._sweep_channel(p["chans"])
+            if sweep["mode"] != 1:
+                raise ValueError("I-T 측정은 스윕 채널이 전압원이어야 합니다 (탭 1 확인).")
+            p["ch"] = sweep
+            if not dark_only:
+                if self.led is None:
+                    raise ValueError("먼저 BioLED를 연결하세요.")
+                wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
+                od = self.it_od_var.get().strip() or DEFAULT_OD
+                p["wl"], p["od"] = wl, od
+                p["presets"] = sorted((dict(q) for q in self.led_presets.get(wl, {}).get(od, [])),
+                                      key=lambda q: q["percent"])
+                if not p["presets"]:
+                    raise ValueError(f"{PRETTY_LABEL[wl]} · {od}에 등록된 세기 프리셋이 없습니다. "
+                                     "탭 3에서 먼저 등록하세요.")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showwarning("I-T 측정", str(e))
+            return
+        self._save_last_used_it()
+        if self.it_session is None:
+            self.start_it_session()
+        p["session"] = self.it_session
+        self._run_worker(self._measure_it, p, what="다크 I-T" if dark_only else "광원 I-T")
+        self._redraw_it_plot()
+
+    def _save_last_used_it(self):
+        self.presets_cfg["last_used_it"] = {
+            "mode": self.it_mode_sel.get(), "bias": self.it_bias_var.get(),
+            "interval": self.it_interval_var.get(), "range": self.it_range_var.get(),
+            "dark_only_s": self.it_dark_only_var.get(), "dark_s": self.it_dark_s_var.get(),
+            "light_s": self.it_light_s_var.get(), "log_scale": self.it_log_scale.get(),
+            "live": self.it_live_var.get(),
+        }
+        try:
+            save_json(STATION_PRESETS_FILE, self.presets_cfg)
+        except OSError:
+            pass
+
+    def _it_all_leds_off(self):
+        """등록된 모든 채널을 끈다. 하나라도 실패하면 예외를 올려 측정을 막는다."""
         if self.led is None:
-            raise RuntimeError("먼저 BioLED를 연결하세요 (상단 'BioLED 연결').")
-        wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
-        od = self.it_od_var.get().strip() or DEFAULT_OD
-        presets = sorted(self.led_presets.get(wl, {}).get(od, []), key=lambda p: p["percent"])
-        if not presets:
-            raise RuntimeError(f"{PRETTY_LABEL[wl]} · {od}에 등록된 세기 프리셋이 없습니다 — "
-                              "탭3 '+ 프리셋 추가'로 먼저 등록하세요.")
-        ch_info = self.led_settings["channels"][wl]
+            self.log("[LED] BioLED 미연결: 광원이 꺼져 있는지 직접 확인하세요")
+            return
+        for n in sorted({c["channel"] for c in self.led_settings["channels"].values()}):
+            self.led.off(n)
+        self._live_is_on = False
+        self._live_wl = None
+        self.after(0, self._refresh_live_state)
+        self.log("[LED] 모든 광원 끔")
 
+    def _measure_it(self, p):
+        led_ch = None if p["dark_only"] else self.led_settings["channels"][p["wl"]]["channel"]
         itc = (self.it_cfg or {}).get("it", {})
-        bias = self.it_bias_var.get()
-        dark_s = self.it_dark_s_var.get()
-        light_s = self.it_light_s_var.get()
-        interval_s = itc.get("sample_interval_s", 0.05)
-        compliance = itc.get("compliance_A", 1e-3)
+        self._it_live = None
+        try:
+            self._it_all_leds_off()
+            range_A = p["range_A"]
+            if range_A is None:
+                range_A = self._it_auto_range(p, led_ch, itc)
+            if p["dark_only"]:
+                timeline = [(None, "dark", p["dark_s"])]
+                label = f"Dark {p['bias']:g}V {p['dark_s']:g}s"
+            else:
+                timeline = [(None, "dark", p["dark_s"])]
+                for q in p["presets"]:
+                    timeline.append((q["percent"], f"{q['percent']}%", p["light_s"]))
+                    timeline.append((None, "dark", p["dark_s"]))
+                label = f"{PRETTY_LABEL[p['wl']]} {p['od']} {p['bias']:g}V"
+            total_s = sum(d for _, _, d in timeline)
+            self.log(f"[I-T] {label}: 총 {total_s:g}s, Range {format_range_i(range_A)}")
+            data, events, source = self._it_acquire(p, total_s, p["interval"], range_A,
+                                                    timeline, led_ch, p["live"])
+        finally:
+            self._it_live = None
+            if led_ch is not None:
+                try:
+                    self.led.off(led_ch)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"⚠ 광원 끄기 실패. 광원을 직접 확인하세요: {e}")
+            self.after(0, self._redraw_it_plot)
+        if not data:
+            if self.smu.dry:
+                self.log("[I-T] Dry-run: 순서만 확인했으며 저장할 데이터는 없습니다")
+                return
+            raise RuntimeError("장비에서 받은 전류 데이터가 없습니다. 저장하지 않았습니다.")
+        rec = p["session"].add_trace(label, range_A, data, events, {
+            "bias_V": p["bias"], "requested_s": total_s, "interval_s": p["interval"],
+            "time_source": source, "mode": "dark" if p["dark_only"] else "light"})
+        self.log(f"[I-T] 완료: {len(data)}점, {data[-1][0]:.1f}s -> {rec['csv_path']}")
+        self.after(0, self._refresh_it_list)
 
-        chans = self._collect_smu_channels()
-        sweep_ch_candidates = [c for c in chans if c["enabled"]]
-        if not sweep_ch_candidates:
-            raise RuntimeError("SMU 채널이 설정되어 있지 않습니다 (탭1 확인).")
-        ch = sweep_ch_candidates[0]
+    def _it_auto_range(self, p, led_ch, itc):
+        """본 측정과 같은 조건으로 2초 재서 고정 Range를 정한다. 다크 모드에서는
+        광원을 켜지 않고, 광원 모드에서만 가장 강한 세기를 켠다."""
+        self.log("[I-T] Range 확인용 2초 측정 (" +
+                 ("광원 끔)" if led_ch is None else f"광원 {p['presets'][-1]['percent']}%)"))
+        try:
+            if led_ch is not None:
+                self.led.set_percent(led_ch, p["presets"][-1]["percent"])
+                time.sleep(1.0)
+            data, _, _ = self._it_acquire(p, 2.0, 0.2, None, [(None, "range", 2.0)],
+                                          None, False, itc.get("compliance_A", 1e-3))
+        finally:
+            if led_ch is not None:
+                self.led.off(led_ch)
+        if not data:
+            if self.smu.dry:
+                return p["ms"]["range_A"]
+            raise RuntimeError("Range 확인용 측정에서 데이터를 받지 못했습니다. "
+                               "Range I를 직접 골라 다시 시도하세요.")
+        peak = max(abs(d[1]) for d in data)
+        rng = max(pick_fixed_range(peak, itc.get("range_margin", 3.0)), IT_AUTO_RANGE_MIN_A)
+        self.log(f"    최대 |I| = {peak:.3e} A → Range {format_range_i(rng)}")
+        return rng
 
-        self.log(f"[IT] 프리스캔: {PRETTY_LABEL[wl]} 최대세기({presets[-1]['percent']}%)에서 |I| 실측 ...")
-        self.led.set_percent(ch_info["channel"], presets[-1]["percent"])
-        time.sleep(1.0)
-        data = self._it_capture(ch, bias, 2.0, 0.2, compliance, None)
-        self.led.off(ch_info["channel"])
-        exp = max((abs(i) for _, i in data), default=compliance)
-        self.log(f"    실측 |I|max = {exp:.3e} A")
-        fixed_range = pick_fixed_range(exp, itc.get("range_margin", 3.0))
-        self.log(f"[IT] 고정 Range I = {format_range_i(fixed_range)}")
-
-        # 시퀀스: dark, P1, dark, P2, ..., Pn, dark(끝) — 프리셋 n개면 dark n+1번, light n번.
-        timeline = [(None, "dark", dark_s)]
-        for p in presets:
-            timeline.append((p["percent"], p["label"], light_s))
-            timeline.append((None, "dark", dark_s))
-        total_s = sum(d for _, _, d in timeline)
-        self.log(f"[IT] {len(timeline)}구간(dark {len(presets)+1}번, light {len(presets)}번), "
-                f"총 {total_s:.0f}s, bias {bias}V")
-
-        self.led.off(ch_info["channel"])
-        self._prep_and_apply(chans, self._collect_measure_settings())
-        self.smu.setup_sources(chans)
-        self.smu.vc_constant(ch["ch"], bias, compliance)
-        n = int((total_s + 1.0) / interval_s) + 1
-        self.smu.setup_measure_it(0.0, interval_s, n, [ch["vname"], ch["iname"]])
-        if fixed_range is not None:
-            self.smu.set_range_fixed(ch["ch"], fixed_range, compliance)
-        self.smu.trigger()
+    def _it_acquire(self, p, total_s, interval_s, range_A, timeline, led_ch, live,
+                    compliance=None):
+        """정전압을 걸고 일정 간격으로 전류를 잰다. (data, events, 시간축 출처)를 돌려준다."""
+        smu = self.smu
+        # 장비의 측정 횟수 상한은 4096점이다. 넘으면 간격을 넓혀 시간을 지킨다.
+        if total_s / interval_s + 1 > IT_MAX_READS:
+            interval_s = math.ceil(total_s / (IT_MAX_READS - 1) * 100) / 100
+            self.log(f"    측정 점이 {IT_MAX_READS}개를 넘어 간격을 {interval_s:g}s로 넓힙니다")
+        n = min(int(round(total_s / interval_s)) + 1, IT_MAX_READS)
+        # 컴플라이언스가 고정 Range를 넘으면 RI가 거부되므로 Range 값으로 맞춘다.
+        comp = compliance if range_A is None else range_A
+        # 스윕(VAR1)으로 정의된 채널을 이 측정에서만 정전압(Constant)으로 바꾼다.
+        # 실제 배선에서 CH1은 Common이므로 반드시 스윕 채널을 써야 한다.
+        ch = {**p["ch"], "func": 3, "const_value": p["bias"], "const_compliance": comp}
+        chans = [ch if c["ch"] == ch["ch"] else c for c in p["chans"]]
+        self._prep_and_apply(chans, p["ms"])
+        smu.setup_sources(chans)
+        smu.setup_measure_it(0.0, interval_s, n, [ch["iname"]])
+        if range_A is None:
+            smu._w_checked(f"RG{ch['ch']},{IT_AUTO_RANGE_MIN_A:g}")
+        else:
+            smu.set_range_fixed(ch["ch"], range_A, comp)
+        if self._abort_evt.is_set():
+            raise MeasurementAborted()
+        smu.trigger()
 
         t0 = time.time()
-        events = []
-        elapsed_target = 0.0
-        n_seg = len(timeline)
-        for k, (level, seg_label, dur) in enumerate(timeline, 1):
-            if level is None:
-                self.led.off(ch_info["channel"])
-            else:
-                self.led.set_percent(ch_info["channel"], level)
-            events.append((round(time.time() - t0, 3), seg_label))
-            elapsed_target += dur
-            edge = t0 + elapsed_target
-            # I-T는 구간 진행이 눈에 보이는 측정이라 남은 시간까지 표시한다.
-            # 여기서도 중단 요청을 확인한다 — I-T는 수십 초~수 분이라
-            # 중간에 멈출 수 있어야 한다.
+        events, points, target = [], [], 0.0
+        step, nxt, last_poll = max(1, int(round(0.25 / interval_s))), 1, 0.0
+        if live:
+            self._it_live, self._it_live_total = points, total_s
+        for k, (level, name, dur) in enumerate(timeline, 1):
+            if led_ch is not None:
+                if level is None:
+                    self.led.off(led_ch)
+                else:
+                    self.led.set_percent(led_ch, level)
+            events.append((round(time.time() - t0, 3), name))
+            target += min(dur, 0.3) if smu.dry else dur
+            edge = t0 + target
             while time.time() < edge:
                 if self._abort_evt.is_set():
-                    self.led.off(ch_info["channel"])
-                    try:
-                        self.smu.abort()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    if led_ch is not None:
+                        self.led.off(led_ch)
+                    smu.abort()
                     raise MeasurementAborted()
-                self.after(0, self._set_busy_ui, True,
-                          f"I-T  {k}/{n_seg}구간 [{seg_label}]  "
-                          f"{time.time()-t0:.0f}/{total_s:.0f}s")
-                time.sleep(0.2 if edge - time.time() > 0.2 else 0.01)
-        self.led.off(ch_info["channel"])
+                now = time.time()
+                if now - last_poll >= 0.5:
+                    last_poll = now
+                    self.after(0, self._set_busy_ui, True,
+                               f"{self._busy_what}  {now - t0:.0f}/{total_s:.0f}s"
+                               + (f"  [{k}/{len(timeline)} {name}]" if len(timeline) > 1 else ""))
+                    # 광원 전환 시각이 밀리지 않도록 전환 1초 전부터는 조회하지 않는다
+                    if live and not smu.dry and edge - now > 1.0:
+                        for _ in range(3):
+                            if nxt > n:
+                                break
+                            q0 = time.time()
+                            val = smu.read_point(ch["iname"], nxt)
+                            if val is None or time.time() - q0 > 1.0:
+                                self.log("    실시간 표시를 중단합니다 (장비 응답 없음 또는 지연). "
+                                         "측정은 계속되며, 끝나면 그래프에 표시됩니다")
+                                live = False
+                                break
+                            if val == 0.0:      # 매뉴얼: 0 = 아직 재지 않은 점
+                                break
+                            points.append(((nxt - 1) * interval_s, val))   # 표시용 어림 시각
+                            nxt += step
+                        self.after(0, self._redraw_it_plot)
+                time.sleep(max(0.0, min(0.05, edge - time.time())))
+        if led_ch is not None:
+            self.led.off(led_ch)
 
-        ok = self.smu.wait_done(should_abort=self._abort_evt.is_set)
-        if not ok and self._abort_evt.is_set():
-            raise MeasurementAborted()
-        t = self.smu.fetch("T")
-        i = self.smu.fetch(ch["iname"])
-        if not t:
-            t = list(range(len(i)))
-        data = list(zip(t, i))
+        ok = smu.wait_done(
+            max_wait_s=max(120, total_s * 4), should_abort=self._abort_evt.is_set, warn_first=False,
+            on_tick=lambda el: self.after(
+                0, self._set_busy_ui, True,
+                f"{self._busy_what}  장비가 남은 점을 재는 중 (+{el:.0f}s)"))
+        if not ok:
+            if self._abort_evt.is_set():
+                raise MeasurementAborted()
+            smu.abort()
+            raise RuntimeError("장비가 측정 완료 신호를 보내지 않아 중단했습니다.")
+        elapsed = time.time() - t0
+        cur = smu.fetch_with_status(ch["iname"])
+        if not cur:
+            return [], events, "none"
+        t, source = self._it_time_axis(ch, len(cur), elapsed)
+        if len(cur) > n:    # 이전 측정의 점이 앞에 남아 있으면 마지막 n점만 쓴다
+            self.log(f"    ⚠ 수신 {len(cur)}점이 설정 {n}점보다 많아 마지막 {n}점만 사용합니다")
+            cur = cur[-n:]
+            t = [x - t[-n] for x in t[-n:]] if source == "instrument" else \
+                [elapsed * k / max(n - 1, 1) for k in range(n)]
+        elif len(cur) < n:
+            self.log(f"    ⚠ 수신 {len(cur)}점이 설정 {n}점보다 적습니다")
+        if len(t) > 1 and range_A is not None:
+            real = (t[-1] - t[0]) / (len(t) - 1)
+            self.log(f"    실제 측정 간격 평균 {real:.3f}s (설정 {interval_s:g}s)")
+            if real > interval_s * 1.2:
+                self.log("    ⚠ 설정한 간격보다 느려서 총 측정 시간이 길어졌습니다. "
+                         "간격을 넓히거나 탭 2에서 적분 시간을 줄이세요")
+        bad = sum(1 for _, s in cur if s and s != "N")
+        if bad:
+            self.log(f"    ⚠ {bad}/{len(cur)}점의 상태가 정상(N)이 아닙니다. "
+                     "전류가 Range 상한에 걸렸을 수 있습니다")
+        if all(v == 0.0 for v, _ in cur):
+            self.log("    ⚠ 전류가 전부 정확히 0입니다. 배선과 탭 1의 채널 배정을 확인하세요")
+        return [(t[k], cur[k][0], cur[k][1]) for k in range(len(cur))], events, source
 
-        stamp = datetime.now().strftime("%y%m%d_%H%M")
-        outdir = os.path.join((self.it_cfg or {}).get("output_dir", IT_OUTPUT_DIR), f"IT_{stamp}")
-        sample = self.sample_name_var.get().strip() or self.station_cfg.get("sample_name", "Sample")
-        base = f"{safe_filename(sample)}_{wl}_{od}_{bias:+.0f}V"
-        save_csv(os.path.join(outdir, base + "_IT.csv"), ["Time (s)", "Current (A)"], data)
-        save_csv(os.path.join(outdir, base + "_events.csv"), ["Elapsed (s)", "Segment"], events)
-        self.log(f"[IT] 완료 -> {outdir}")
-
-    def _it_capture(self, ch, bias, total_s, interval_s, compliance, fixed_range):
-        chans = self._collect_smu_channels()
-        self._prep_and_apply(chans, self._collect_measure_settings())
-        self.smu.setup_sources(chans)
-        self.smu.vc_constant(ch["ch"], bias, compliance)
-        n = int(total_s / interval_s) + 1
-        self.smu.setup_measure_it(0.0, interval_s, n, [ch["vname"], ch["iname"]])
-        if fixed_range is not None:
-            self.smu.set_range_fixed(ch["ch"], fixed_range, compliance)
-        self.smu.trigger()
-        ok = self.smu.wait_done(should_abort=self._abort_evt.is_set)
-        if not ok and self._abort_evt.is_set():
-            raise MeasurementAborted()
-        i = self.smu.fetch(ch["iname"])
-        t = list(range(len(i)))
-        return list(zip(t, i))
+    def _it_time_axis(self, ch, n, elapsed):
+        """장비 시간 기록을 읽는다. 이름 형식이 실기 미확인이라 두 형식을 차례로
+        시도하고, 둘 다 안 되면 실제 소요 시간을 점 수로 나눈 추정값을 쓴다."""
+        for name in (f"{ch['iname']}T", f"CH{ch['ch']}T"):
+            t = self.smu.fetch(name)
+            if (len(t) == n and n > 1 and all(b >= a for a, b in zip(t, t[1:]))
+                    and 0.3 * elapsed - 1 <= t[-1] - t[0] <= 1.2 * elapsed + 1
+                    and t[-1] > t[0]):
+                return t, "instrument"
+        self.log("    ⚠ 장비의 시간 기록을 읽지 못해, 시간축은 총 소요 시간을 "
+                 "균등하게 나눈 추정값입니다")
+        return [elapsed * k / max(n - 1, 1) for k in range(n)], "estimated"
 
     def on_close(self):
         """창 X 버튼을 눌렀을 때. 장비가 물려 있으면 바로 닫지 않고 확인한다.
