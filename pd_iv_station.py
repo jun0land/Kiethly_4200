@@ -135,7 +135,8 @@ COMPLIANCE_OVERRANGE = 1.05
 
 def max_compliance_for(range_A: float) -> float:
     """이 레인지에서 설정 가능한 최대 컴플라이언스."""
-    return range_A * COMPLIANCE_OVERRANGE
+    # 1.0500000000000001e-05처럼 길어지면 입력칸에서 1.05로 잘려 보인다
+    return float(f"{range_A * COMPLIANCE_OVERRANGE:.6g}")
 
 
 def min_range_for(compliance_A: float) -> float:
@@ -483,7 +484,7 @@ class Keithley4200:
         자동 폴백한다.
 
         ⚠ **컴플라이언스는 고정 레인지의 105%까지만 가능하다**
-        (COMPLIANCE_OVERRANGE, 탭2 자동 보정과 같은 기준). 예전 기본값이
+        (COMPLIANCE_OVERRANGE, 설정 탭 자동 보정과 같은 기준). 예전 기본값이
         Range 10uA + 컴플라이언스 1mA(100배)라 모순된 조합이었고, 이것이
         RI Syntax Error의 원인으로 보인다(장비가 RI를 지원하지 않아서가
         아니라). 실제 KITE 측정 파일도 Range 100uA / 컴플라이언스 11uA로
@@ -491,7 +492,7 @@ class Keithley4200:
         cap = max_compliance_for(range_A)
         if compliance_A > cap * (1 + 1e-9):
             self.log(f"    ⚠ 컴플라이언스({compliance_A:g}A)가 Range I({range_A:g}A)의 상한 "
-                    f"{cap:g}A(105%)를 넘습니다 — RI가 거부될 수 있습니다. 탭2에서 "
+                    f"{cap:g}A(105%)를 넘습니다 — RI가 거부될 수 있습니다. 설정 탭에서 "
                     "컴플라이언스를 낮추거나 Range를 올리세요(거부되면 RG 폴백으로 "
                     "오토레인징이 됩니다).")
         self._w(f"RI{ch},{range_A:g},{compliance_A:g}")
@@ -628,7 +629,7 @@ class BioLED:
             raise RuntimeError(
                 f"이 BioLED 장비에는 채널 {channel}번이 없습니다 "
                 f"(사용 가능: 1~{self.channels}번).\n\n"
-                "파장↔채널 배정이 실제 장비와 다릅니다. 상단 'LED 포트 배정'에서 "
+                "파장↔채널 배정이 실제 장비와 다릅니다. 설정 탭의 'LED 포트 배정'에서 "
                 "실제로 LED가 꽂힌 채널 번호로 고쳐주세요."
             )
 
@@ -946,7 +947,7 @@ DEFAULT_STATION_CONFIG = {
     "output_dir": SESSIONS_DIR,
     # 기본 결선: example/15s_1 [dd876543].xls (실제 KITE 산출물) Settings 시트에서
     # 확인된 실측 배선 그대로 — SMU1=Cathode(Common), SMU2=Anode(Voltage Sweep).
-    # HANDOFF 9번 미해결 항목 #1 여기서 해소됨. 배선이 다르면 탭1에서 바꾸면 된다.
+    # HANDOFF 9번 미해결 항목 #1 여기서 해소됨. 배선이 다르면 설정 탭 SMU 구성에서 바꾸면 된다.
     # 채널 이름(vname/iname)은 매뉴얼 표기 'BBBBBB'/'CCCCCC'가 정확히 6글자라 —
     # 6글자를 넘기면 DE 정의 자체가 조용히 Syntax Error 날 수 있다(실기에서 확인됨).
     # "VA"/"IA"는 4.3절에서 41점 수신까지 검증된 이름이라 그대로 재사용.
@@ -1037,22 +1038,23 @@ HELP_TEXT = """\
   - BioLED(BLS-SA02-U)는 시리얼(COM 포트) 장치가 아니라 **USB HID 장치**다
     (Mightex 공식 SDK 매뉴얼에 명시된 사실). 그래서 장치관리자에 COM 포트로
     절대 안 뜨고, "포트 번호를 입력"하는 절차 자체가 없다 — 그냥 USB로
-    연결하고 상단 "BioLED 연결" 버튼만 누르면 된다. 내부적으로는 Mightex
+    연결하고 오른쪽 위 "BioLED 연결" 버튼만 누르면 된다. 내부적으로는 Mightex
     공식 SDK DLL(Mightex_BLSDriver_SDK.dll + HIDDLL.dll, 이 파일과 같은
     폴더에 있어야 함)을 ctypes로 직접 호출한다.
   - ⚠ BLS 전용 소프트웨어(BioLEDController.exe)가 이미 켜져 있으면 장치를
     독점 사용 중이라 이 프로그램이 못 엽니다 — 연결하기 전에 완전히 종료할 것.
   - 개별 연결 점검: cli_tools\\bls_dll_test.py
   - 프리셋(세기 %) 등록은 cli_tools\\bioled_controller.py를 한 번 열어 등록해
-    두면 이 프로그램 탭3에서 그대로 불러온다(같은 bioled_presets.json 공유).
+    두면 이 프로그램 I-V 탭에서 그대로 불러온다(같은 bioled_presets.json 공유).
 
 
-2. 창 상단
-──────────
-  - "Dry-run(장비 없이 로직만)": 체크돼 있으면 실제 명령을 장비로 보내지
-    않고 로그만 찍는다. 처음 눌러볼 때, 또는 장비 없이 화면 흐름만 확인할
-    때 켜둘 것. 실제 측정을 하려면 반드시 체크 해제.
-  - "Keithley 연결" / "BioLED 연결": 각각 따로 연결한다. 연결 성공 시 로그에
+2. 창 오른쪽 위
+──────────────
+  - 맨 오른쪽 "Dry-run / 실측 모드": 누를 때마다 바뀐다. Dry-run이면 실제
+    명령을 장비로 보내지 않고 로그만 찍는다. 실제로 재려면 "실측 모드"여야
+    한다. 연결한 뒤에 바꿨다면 장비를 해제했다가 다시 연결할 것.
+  - "4200 / BioLED / 2400": 누르면 연결하고, 연결된 뒤 누르면 해제한다.
+    ●(초록)이면 연결된 상태다. 4200 연결에 성공하면 로그에
         [4200] 연결 (DLL): ret=1, socket_err=0
         [4200] 응답: KI4200 V9.1-SP1
     가 뜨면 정상. ret=1이 정상이고 0이 아니라는 점 주의(직관과 반대).
@@ -1060,9 +1062,66 @@ HELP_TEXT = """\
 
 3. 탭별 사용법
 ──────────────
-  [0. 사용법] — 지금 보고 있는 이 탭.
+  [I-V 측정] — 왼쪽을 위에서 아래로: 세션 → 광원 A·B → Range → 측정.
+    - "새 세션 시작"을 먼저 눌러야 측정 버튼들이 동작한다(세션 = 하나의
+      샘플에 대한 측정 묶음, sessions\\폴더에 즉시 CSV로 백업됨).
+    - 파장 드롭다운은 "8: 940 nm"처럼 분석 앱 브래킷 코드 번호를 같이 보여주고,
+      큰 파장(940)이 위로 오도록 정렬돼 있다.
+    - ⚠ 헷갈리기 쉬운 두 가지 번호 구분:
+        · 파장 목록의 "8: 940 nm" 앞 번호 = **브래킷 코드**.
+          엑셀 파일명 (샘플명)[dd8].xlsx 에 들어가고, 분석 앱이 이 글자로
+          트레이스가 무슨 파장인지 복원한다. 고정값이라 건드릴 일이 없다.
+        · 설정 탭 "LED 포트 배정" = **BioLED 하드웨어의 출력 포트 번호**.
+          그 파장 LED 케이블을 본체 몇 번 포트에 꽂았는지를 알려주는 값이다.
+          케이블을 다른 포트로 옮겨 꽂았을 때만 바꾸면 된다.
+    - "OD(ND필터)" 칸으로 세기 프리셋을 OD별로 나눠 관리한다. ND 필터는
+      사람이 손으로 끼우는 것이라 프로그램이 알 수 없지만, 같은 %라도 OD가
+      다르면 실제 광량이 다르므로 "이 파장 · 이 OD"로 묶어서 등록해야
+      나중에 헷갈리지 않는다. 새 OD 값(예: OD2)은 그 칸에 직접 입력하고
+      "편집 → 현재 세기를 새 프리셋으로"를 누르면 새로 생긴다.
 
-  [1. SMU 구성] — 소자에 실제로 연결된 배선대로 채널을 정의하는 곳.
+    - ★ A(BioLED) 칸의 슬라이더 — BioLED 전용 소프트웨어를 따로 띄울 필요 없이
+      여기서 바로 광량을 맞춘다. 사용 순서:
+        ① 파장·OD 선택 → ② "켜기" → ③ 슬라이더를 드래그하거나 숫자칸을
+        클릭하고 ↑/↓ 키로 0.1 %씩 미세조정 (BioLED에 즉시 반영됨)
+        → ④ 파워미터가 원하는 값(예: 1 mW)을 가리키면
+        → ⑤ "편집 → 현재 세기를 새 프리셋으로" → 이름만 입력(예: `1 mW`)
+      **세기를 다시 타이핑할 필요가 없다** — 지금 슬라이더에 있는 값이 그대로
+      저장된다. 이름 입력창은 **커서가 자동으로 들어가 있어** 바로 타이핑하면
+      되고, Enter로 확인 / Esc로 취소된다.
+      · 켠 상태에서 파장을 바꾸면 이전 파장은 자동으로 꺼진다(광원 하나만 켜짐).
+      · 측정을 실행하면 측정 쪽이 광원을 제어하고 끝나면 꺼지므로, 실시간
+        조절도 자동으로 해제된다.
+    - 프리셋은 cli_tools\\bioled_controller.py와 같은 파일을 공유하므로 거기서
+      등록한 것도 그대로 보인다(그쪽도 OD별로 나뉘어 있다). 파장·OD를 바꾸면
+      그 조합에 등록된 프리셋만 자동으로 드롭다운에 나타난다.
+    - 프리셋 수정·삭제는 드롭다운에서 프리셋을 고른 뒤 "편집"을 누른다.
+    - Dark 세 가지와 광원 A / B / A+B 단추로 한 트레이스씩 쌓는다.
+    - 가운데 그래프에 측정된 트레이스가 |전류| 로그스케일로 즉시 겹쳐 그려진다
+      (KITE 화면처럼 누적해서 볼 수 있다). 전류가 정확히 0으로 읽히면 그래프
+      맨 아래에 평평한 선으로 표시된다(사라지지 않음 — "0으로 측정됐다"는
+      뜻이지 "그래프가 고장났다"는 뜻이 아니다).
+    - 목록에서 줄을 눌러 체크(☑)하면: 보기·숨기기 / 삭제(여러 개 가능) / 라벨 수정 / 위·아래로 이동이
+      가능하다. 실제 4200(KITE)은 실행·Append만 되고 중간 삭제나 시트 이름
+      바꾸기가 안 되지만, 이 프로그램은 엑셀 파일을 우리가 직접 새로 만들기
+      때문에 중간 트레이스를 지우거나 순서를 바꿔도 내보내기 결과에는 아무
+      문제가 없다.
+    - "엑셀 내보내기"를 누르기 전까지 위쪽 "샘플명" 입력란은 자유롭게 바꿀 수
+      있고, 그 시점의 값이 파일명에 들어간다(세션 폴더 이름 자체는 세션을
+      시작할 때 이름으로 고정되지만, 이건 내부 백업 폴더일 뿐 파일명과는 별개).
+      목록 아래 "파일명"에 실제로 저장될 이름이 실시간으로
+      미리 보인다.
+    - 브래킷 코드(예: dd4)는 분석 앱(pd_app)이 트레이스 라벨을 복원하는 데
+      쓰는 코드다. 라벨을 바꾸거나 순서를 바꾸면 자동으로 다시 계산된다.
+
+  [I-T 측정] — 시간에 따른 전류 측정.
+    · 다크만: 측정 시간(예: 120초)을 넣고 시작. 광원은 한 번도 켜지 않는다.
+    · 광원 켜고 끄기 반복: 파장·OD에 등록한 세기 프리셋을 낮은 것부터 사용.
+      Range를 '자동'으로 두면 시작 전에 가장 강한 세기를 약 3초 켠다.
+    · 측정이 끝나면 CSV가 자동 저장되고 그래프에 겹쳐 그려진다.
+    · 새 소자를 잴 때는 '새 I-T 세션 시작'을 누른다.
+
+  [장비 · 측정 설정] 왼쪽, SMU 구성 — 소자에 실제로 연결된 배선대로 채널을 정의하는 곳.
     - 채널/사용/전압이름/전류이름/소스모드/소스함수를 채우고
       "4200에 적용(DE 전송)"을 누르면 그 즉시 장비에 채널 정의가 전송된다.
     - 전압/전류 "이름"은 반드시 6글자 이하! (Keithley 매뉴얼 제한, 넘기면
@@ -1075,7 +1134,7 @@ HELP_TEXT = """\
     - "설정 저장"을 누르면 station_config.json에 저장되어 다음 실행 때도
       그대로 유지된다.
 
-  [2. 측정 설정] — Dark(음/양 분리 2회) / 광전류(한 번에 스윕) 값, 적분시간,
+  [장비 · 측정 설정] 오른쪽, 측정 설정 — Dark(음/양 분리 2회) / 광전류(한 번에 스윕) 값, 적분시간,
     분해능, Range I 방식을 정하는 곳. "프리셋"으로 이름 붙여 여러 세트를
     저장/전환할 수 있다(예: 저잡음용 vs 빠른측정용).
     - **적분시간(IT)**: 한 점을 잴 때 SMU가 신호를 얼마나 오래 평균化(적분)
@@ -1101,65 +1160,6 @@ HELP_TEXT = """\
       이 보이면 정상 동작이다(에러가 아니라 자동 복구가 실행된 것). 이미
       실기에서 이 장비는 RG로 폴백해야 한다는 게 확인됐다.
 
-  [3. 측정 실행] — 실제로 스윕을 실행하는 화면.
-    - "새 세션 시작"을 먼저 눌러야 측정 버튼들이 동작한다(세션 = 하나의
-      샘플에 대한 측정 묶음, sessions\\폴더에 즉시 CSV로 백업됨).
-    - 파장 드롭다운은 "8: 940 nm"처럼 분석 앱 브래킷 코드 번호를 같이 보여주고,
-      큰 파장(940)이 위로 오도록 정렬돼 있다.
-    - ⚠ 헷갈리기 쉬운 두 가지 번호 구분:
-        · 파장 목록의 "8: 940 nm" 앞 번호 = **브래킷 코드**.
-          엑셀 파일명 (샘플명)[dd8].xlsx 에 들어가고, 분석 앱이 이 글자로
-          트레이스가 무슨 파장인지 복원한다. 고정값이라 건드릴 일이 없다.
-        · 상단 "LED 포트 배정" = **BioLED 하드웨어의 출력 포트 번호**.
-          그 파장 LED 케이블을 본체 몇 번 포트에 꽂았는지를 알려주는 값이다.
-          케이블을 다른 포트로 옮겨 꽂았을 때만 바꾸면 된다.
-    - "OD(ND필터)" 칸으로 세기 프리셋을 OD별로 나눠 관리한다. ND 필터는
-      사람이 손으로 끼우는 것이라 프로그램이 알 수 없지만, 같은 %라도 OD가
-      다르면 실제 광량이 다르므로 "이 파장 · 이 OD"로 묶어서 등록해야
-      나중에 헷갈리지 않는다. 새 OD 값(예: OD2)은 그 칸에 직접 입력하고
-      "+ 현재 세기를 프리셋으로"를 누르면 새로 생긴다.
-
-    - ★ "실시간 세기 조절" — BioLED 전용 소프트웨어를 따로 띄울 필요 없이
-      여기서 바로 광량을 맞춘다. 사용 순서:
-        ① 파장·OD 선택 → ② "켜기" → ③ 슬라이더를 드래그하거나 숫자칸을
-        클릭하고 ↑/↓ 키로 0.1 %씩 미세조정 (BioLED에 즉시 반영됨)
-        → ④ 파워미터가 원하는 값(예: 1 mW)을 가리키면
-        → ⑤ "+ 현재 세기를 프리셋으로" 클릭 → 이름만 입력(예: `1 mW`)
-      **세기를 다시 타이핑할 필요가 없다** — 지금 슬라이더에 있는 값이 그대로
-      저장된다. 이름 입력창은 **커서가 자동으로 들어가 있어** 바로 타이핑하면
-      되고, Enter로 확인 / Esc로 취소된다.
-      · 켠 상태에서 파장을 바꾸면 이전 파장은 자동으로 꺼진다(광원 하나만 켜짐).
-      · 측정을 실행하면 측정 쪽이 광원을 제어하고 끝나면 꺼지므로, 실시간
-        조절도 자동으로 해제된다.
-    - 프리셋은 cli_tools\\bioled_controller.py와 같은 파일을 공유하므로 거기서
-      등록한 것도 그대로 보인다(그쪽도 OD별로 나뉘어 있다). 파장·OD를 바꾸면
-      그 조합에 등록된 프리셋만 자동으로 드롭다운에 나타난다.
-    - "프리셋 수정" / "프리셋 삭제"는 드롭다운에서 프리셋을 고른 뒤 누른다.
-    - Dark 0→−1V / Dark 0→+1V / 선택 광원 I-V 버튼으로 한 트레이스씩 쌓는다.
-    - 오른쪽 그래프에 측정된 트레이스가 |전류| 로그스케일로 즉시 겹쳐 그려진다
-      (KITE 화면처럼 누적해서 볼 수 있다). 전류가 정확히 0으로 읽히면 그래프
-      맨 아래에 평평한 선으로 표시된다(사라지지 않음 — "0으로 측정됐다"는
-      뜻이지 "그래프가 고장났다"는 뜻이 아니다).
-    - 목록에서 줄을 눌러 체크(☑)하면: 보기·숨기기 / 삭제(여러 개 가능) / 라벨 수정 / 위·아래로 이동이
-      가능하다. 실제 4200(KITE)은 실행·Append만 되고 중간 삭제나 시트 이름
-      바꾸기가 안 되지만, 이 프로그램은 엑셀 파일을 우리가 직접 새로 만들기
-      때문에 중간 트레이스를 지우거나 순서를 바꿔도 내보내기 결과에는 아무
-      문제가 없다.
-    - "엑셀 내보내기"를 누르기 전까지 위쪽 "샘플명" 입력란은 자유롭게 바꿀 수
-      있고, 그 시점의 값이 파일명에 들어간다(세션 폴더 이름 자체는 세션을
-      시작할 때 이름으로 고정되지만, 이건 내부 백업 폴더일 뿐 파일명과는 별개).
-      트레이스 목록 아래 "내보낼 파일명" 칸에 실제로 저장될 이름이 실시간으로
-      미리 보인다.
-    - 브래킷 코드(예: dd4)는 분석 앱(pd_app)이 트레이스 라벨을 복원하는 데
-      쓰는 코드다. 라벨을 바꾸거나 순서를 바꾸면 자동으로 다시 계산된다.
-
-  [4. I-T 측정] — 시간에 따른 전류 측정.
-    · 다크만: 측정 시간(예: 120초)을 넣고 시작. 광원은 한 번도 켜지 않는다.
-    · 광원 켜고 끄기 반복: 파장·OD에 등록한 세기 프리셋을 낮은 것부터 사용.
-      Range를 '자동'으로 두면 시작 전에 가장 강한 세기를 약 3초 켠다.
-    · 측정이 끝나면 CSV가 자동 저장되고 그래프에 겹쳐 그려진다.
-    · 새 소자를 잴 때는 '새 I-T 세션 시작'을 누른다.
-
 
 4. 로그 읽는 법
 ───────────────
@@ -1171,9 +1171,8 @@ HELP_TEXT = """\
     으로 나오면 이 줄에 무엇이 찍혔는지가 원인 파악의 핵심 단서다.
   - "N개 포인트 상태코드가 'N'이 아님": 컴플라이언스/오버플로가 의심되는
     점이 있다는 뜻. CSV/엑셀의 Status 열에서 정확히 몇 번째 점인지 볼 수 있다.
-  - 탭 3(측정 실행)에서는 로그가 그래프 오른쪽에 보인다. 칸 사이 경계선을
-    좌우로 드래그하면 폭이 조절된다. 다른 탭에서는 창 아래쪽에 보이고,
-    경계선을 위아래로 드래그하면 높이가 조절된다.
+  - 맨 아래 줄에 마지막 로그가 보인다(경고·오류는 빨간색). "로그 펼치기"를
+    누르면 전체가 보이고, 펼친 상태는 다음 실행 때도 유지된다.
 
 
 5. 문제가 생기면
@@ -1186,10 +1185,9 @@ HELP_TEXT = """\
 
 6. 광원 B (2400) / 듀얼광
 ─────────────────────────
-  - 탭 3 오른쪽 위에서 '광원 B · 듀얼광'을 고르면 아래 칸이 바뀐다.
-    거기서 2400을 연결하고 LED와 전류(mA)를 정한다.
-    파워미터를 보며 맞춘 뒤 '+ 프리셋'으로 이름을 붙여 저장한다.
-  - B만: 광원 B만 켜고 측정.  A+B: 위에서 고른 BioLED와 동시에 켜고 측정.
+  - 오른쪽 위에서 2400을 연결하고, I-V 탭의 B 칸에서 LED와 전류(mA)를
+    정한다. 파워미터를 보며 맞춘 뒤 "편집"에서 이름을 붙여 저장한다.
+  - B: 광원 B만 켜고 측정.  A+B: 위에서 고른 BioLED와 동시에 켜고 측정.
   - A → B → A+B: 같은 조건으로 세 번 이어서 측정. Dark는 따로 잰다.
   - 측정별 광원 조건은 세션 폴더의 light_log.csv에 남는다.
   - 프로그램이 멈추거나 GPIB가 빠지면 2400 앞면 OUTPUT 버튼으로 끈다.
@@ -1205,9 +1203,8 @@ class App(tk.Tk):
         self.title("PD 측정 스테이션 — Keithley 4200 + BioLED + 2400 LED")
         # 크기는 테마 적용 후 화면 배율에 맞춰 정한다(_apply_scaled_geometry)
         self.geometry("1280x900")
-        # 탭3의 파장/OD/프리셋/버튼 한 줄, 탭1의 8열 SMU 표 등이 이보다 좁으면
-        # 버튼이나 안내문구가 잘린다 — 최소 크기를 강제해서 방지.
-        self.minsize(1150, 780)
+        # 이보다 좁으면 설정 탭의 SMU 표나 I-V 탭의 측정 단추가 잘린다
+        self.minsize(1180, 680)
 
         self.station_cfg = load_json(STATION_CONFIG_FILE, DEFAULT_STATION_CONFIG)
         self.presets_cfg = load_json(STATION_PRESETS_FILE, DEFAULT_STATION_PRESETS)
@@ -1220,7 +1217,7 @@ class App(tk.Tk):
         self.led = None          # BioLED
         self.tl = None           # LED2400 (광원 B)
         self.session = None      # Session
-        self.it_session = None   # ITSession (탭 4)
+        self.it_session = None   # ITSession (I-T 탭)
         self._it_live = None     # I-T 측정 중 실시간으로 그릴 점
         self._it_live_total = 0.0
         self.led_ramp_var = tk.StringVar(
@@ -1266,13 +1263,10 @@ class App(tk.Tk):
         self.station_cfg["dry_run"] = self.dry_run.get()
         save_json(STATION_CONFIG_FILE, self.station_cfg)
         if self.dry_run.get():
-            self.dry_banner.config(
-                text="🔶 DRY-RUN 켜짐 — 실제 장비로 명령을 보내지 않습니다",
-                background="#fff3cd", foreground="#7a5b00")
+            self.dry_banner.config(text="Dry-run (장비 없이 연습)",
+                                   background="#fff3cd", foreground="#7a5b00")
         else:
-            self.dry_banner.config(
-                text="🔴 실측 모드 — 지금부터 실제 4200/BioLED로 명령이 나갑니다",
-                background="#f8d7da", foreground="#7a1c1c")
+            self.dry_banner.config(text="실측 모드", background="#f8d7da", foreground="#7a1c1c")
 
     # ---------- 공통 ----------
     def log(self, msg):
@@ -1282,9 +1276,11 @@ class App(tk.Tk):
         try:
             while True:
                 msg = self.q.get_nowait()
-                for box in (self.log_text, self.run_log_text, self.it_log_text):
-                    box.insert("end", msg + "\n")
-                    box.see("end")
+                self.log_text.insert("end", msg + "\n")
+                self.log_text.see("end")
+                bad = "✘" in msg or "⚠" in msg
+                self.log_last_lbl.config(text=msg.strip().split("\n")[0],
+                                         fg="#c0392b" if bad else "#1a1a1a")
         except queue.Empty:
             pass
         self._drain_after_id = self.after(150, self._drain_queue)
@@ -1296,8 +1292,8 @@ class App(tk.Tk):
         150% 모니터에서 창이 2/3 크기로 쪼그라든다. 그래서 배율만큼 곱해준다.
         화면보다 커지지 않도록 상한도 둔다."""
         sc = self.theme.get("scale", 1.0)
-        w, h = int(1280 * sc), int(900 * sc)
-        mw, mh = int(1150 * sc), int(780 * sc)
+        w, h = int(1360 * sc), int(860 * sc)
+        mw, mh = int(1180 * sc), int(680 * sc)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w, h = min(w, sw - 40), min(h, sh - 80)
         self.geometry(f"{w}x{h}")
@@ -1333,7 +1329,7 @@ class App(tk.Tk):
                 w.state(["disabled"] if busy else ["!disabled"])
             except Exception:  # noqa: BLE001 — 파괴된 위젯 등
                 pass
-        # 중단 버튼만 반대로 — 측정 중에 눌러야 하는 버튼이다 (탭 3, 탭 4)
+        # 중단 버튼만 반대로 — 측정 중에 눌러야 하는 버튼이다 (I-V 탭, I-T 탭)
         for btn in (self.abort_btn, self.it_abort_btn):
             try:
                 btn.state(["!disabled"] if busy and not self._abort_evt.is_set()
@@ -1409,69 +1405,186 @@ class App(tk.Tk):
         threading.Thread(target=_wrap, daemon=True).start()
 
     def _build(self):
-        self.dry_banner = tk.Label(self, text="", anchor="w", padx=8, pady=3,
-                                   font=("", 9, "bold"))
-        self.dry_banner.pack(fill="x")
+        # 맨 아래: 로그 한 줄. '펼치기'를 누르면 전체 로그가 보인다 (모든 탭 공용).
+        self._build_log_bar()
 
-        top = ttk.Frame(self, padding=6)
-        top.pack(fill="x")
-        ttk.Checkbutton(top, text="Dry-run(장비 없이 로직만)", variable=self.dry_run
-                        ).pack(side="left")
-        ttk.Label(top, text="   ").pack(side="left")
-        # --- Keithley 상태 ---
-        self.conn_status = ttk.Label(top, text="● Keithley 미연결", foreground="gray")
-        self.conn_status.pack(side="left")
-        # 연결/해제를 한 버튼으로 토글한다 — 장비가 혼자 끊겼을 때 개별로
-        # 다시 붙일 수 있어야 해서(모두 해제만으로는 불편)
-        self.smu_btn = ttk.Button(top, text="Keithley 연결", width=16, command=self.toggle_smu)
-        self.smu_btn.pack(side="left", padx=4)
-        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=10)
-        # --- BioLED 상태 (연결 여부를 한눈에) ---
-        self.led_status = ttk.Label(top, text="● BioLED 미연결", foreground="gray")
-        self.led_status.pack(side="left")
-        self.led_btn = ttk.Button(top, text="BioLED 연결", width=16, command=self.toggle_led)
-        self.led_btn.pack(side="left", padx=4)
-        ttk.Button(top, text="LED 포트 배정", command=self.edit_led_channels).pack(side="left", padx=2)
-        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=10)
-        ttk.Button(top, text="모두 해제", command=self.disconnect_all).pack(side="left", padx=4)
-
-        # 탭 영역과 로그 창 사이에 드래그 가능한 구분선(sash)을 둬서
-        # 로그 창 높이를 사용자가 직접 조절할 수 있게 한다.
-        paned = ttk.PanedWindow(self, orient="vertical")
-        paned.pack(fill="both", expand=True, padx=8, pady=(0, 6))
-
-        self.nb = ttk.Notebook(paned)
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=8, pady=(6, 0))
+        self.nb = ttk.Notebook(body)
+        self.nb.pack(fill="both", expand=True)
+        # I-V·I-T 탭이 설정 탭의 변수를 쓰므로 설정부터 만들고, 보이는 순서는 뒤에 정한다
         self._build_tab_help()
-        self._build_tab_smu()
-        self._build_tab_measure()
+        self._build_tab_setup()
         self._build_tab_run()
         self._build_tab_it()
-        paned.add(self.nb, weight=6)   # 그래프가 세로로 눌리지 않게 탭 쪽에 더 배분
+        for pos, tab in enumerate((self._run_tab, self._it_tab, self._setup_tab)):
+            self.nb.insert(pos, tab)
+        self.nb.select(self._run_tab)
+        self._show_log(bool(self.station_cfg.get("log_open", False)))
+        self.nb.bind("<<NotebookTabChanged>>",
+                     lambda e: self._show_log(self._log_open), add="+")
 
-        # 탭 3에서는 로그가 그래프 오른쪽 칸(run_log_text)에 있으므로 이 하단 로그를
-        # 숨겨 세로 공간을 그래프에 준다. 다른 탭에서는 그대로 하단에 보인다.
-        bottom = ttk.Frame(paned, padding=6)
-        ttk.Label(bottom, text="로그 (경계선을 위아래로 드래그하면 높이 조절)").pack(anchor="w")
-        log_box = ttk.Frame(bottom)
-        log_box.pack(fill="both", expand=True)
-        log_scroll = ttk.Scrollbar(log_box, orient="vertical")
-        self.log_text = tk.Text(log_box, height=5, yscrollcommand=log_scroll.set)
-        log_scroll.config(command=self.log_text.yview)
-        log_scroll.pack(side="right", fill="y")
+        # 오른쪽 위: 장비 연결과 Dry-run. 탭 줄의 빈 자리에 올려 세로 공간을 아낀다.
+        bar = ttk.Frame(body)
+        bar.place(relx=1.0, y=0, anchor="ne")
+        self.smu_btn = ttk.Button(bar, text="○ 4200 연결", command=self.toggle_smu)
+        self.led_btn = ttk.Button(bar, text="○ BioLED 연결", command=self.toggle_led)
+        self.tl_btn = self._register_busy_widget(
+            ttk.Button(bar, text="○ 2400 연결", command=self.toggle_tl))
+        for b in (self.smu_btn, self.led_btn, self.tl_btn):
+            b.pack(side="left", padx=2)
+        # 실측/Dry-run 표시이자 전환 단추. 글자와 색은 _on_dry_run_change가 정한다.
+        self.dry_banner = tk.Label(bar, padx=12, pady=5, cursor="hand2", font=("", 9, "bold"))
+        self.dry_banner.bind("<Button-1>", lambda e: self._toggle_dry_run())
+        self.dry_banner.pack(side="left", padx=(8, 0))
+        self._tl_show()
+
+    def _toggle_dry_run(self):
+        if self.busy:
+            messagebox.showinfo("측정 중", "측정이 끝난 뒤에 바꿀 수 있습니다.")
+            return
+        self.dry_run.set(not self.dry_run.get())
+
+    def _build_log_bar(self):
+        line = ttk.Frame(self, padding=(10, 3))
+        line.pack(side="bottom", fill="x")
+        self.log_toggle_btn = ttk.Button(line, style="Small.TButton", command=self._toggle_log)
+        self.log_toggle_btn.pack(side="right")
+        ttk.Label(line, text="로그", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        self.log_last_lbl = tk.Label(line, anchor="w", text="")
+        self.log_last_lbl.pack(side="left", fill="x", expand=True)
+        self._log_box = box = ttk.Frame(self, padding=(8, 4, 8, 0))
+        sb = ttk.Scrollbar(box, orient="vertical")
+        self.log_text = tk.Text(box, height=11, wrap="word", yscrollcommand=sb.set)
+        sb.config(command=self.log_text.yview)
+        sb.pack(side="right", fill="y")
         self.log_text.pack(side="left", fill="both", expand=True)
-        paned.add(bottom, weight=1)
-        self._log_paned, self._log_bottom = paned, bottom
-        self.nb.bind("<<NotebookTabChanged>>", self._place_log, add="+")
+        self._log_line, self._log_open, self._log_hosts = line, False, {}
 
-    def _place_log(self, _event=None):
-        """탭 3·4이면 하단 로그를 숨기고, 다른 탭이면 다시 보인다."""
-        on_run = self.nb.select() in (str(self._run_tab), str(self._it_tab))
-        shown = str(self._log_bottom) in self._log_paned.panes()
-        if on_run and shown:
-            self._log_paned.forget(self._log_bottom)
-        elif not on_run and not shown:
-            self._log_paned.add(self._log_bottom, weight=1)
-            self.log_text.see("end")
+    def _show_log(self, on):
+        self._log_open = on
+        if on:
+            # I-V·I-T 탭에서는 그래프 아래에만 펼쳐 왼쪽 조작 칸을 가리지 않는다
+            tab = self.nb.nametowidget(self.nb.select()) if hasattr(self, "nb") else None
+            host = self._log_hosts.get(tab)
+            if host is not None:
+                self._log_box.pack(in_=host, side="bottom", fill="x", before=host.winfo_children()[0])
+                self._log_box.lift()
+            else:
+                self._log_box.pack(in_=self, side="bottom", fill="x", after=self._log_line)
+            self.after_idle(self.log_text.see, "end")
+        else:
+            self._log_box.pack_forget()
+        self.log_toggle_btn.config(text="로그 접기 ▾" if on else "로그 펼치기 ▴")
+
+    def _toggle_log(self):
+        self._show_log(not self._log_open)
+        self.station_cfg["log_open"] = self._log_open
+        save_json(STATION_CONFIG_FILE, self.station_cfg)
+
+    # ---------- 화면 조각 (I-V 탭·I-T 탭 공용) ----------
+    @staticmethod
+    def _line(parent):
+        return tk.Frame(parent, background="#e3deda", width=1, height=1)
+
+    def _section(self, parent, title="", mark=""):
+        """왼쪽 조작 칸의 한 구획. 상자 대신 얇은 선으로 나눈다. (본문, 제목 줄)을 준다."""
+        box = ttk.Frame(parent)
+        box.pack(fill="x", pady=(0, 5))
+        self._line(box).pack(fill="x", pady=(0, 6))
+        head = ttk.Frame(box)
+        if title:
+            head.pack(fill="x", pady=(0, 3))
+            if mark:
+                ttk.Label(head, text=mark, style="Accent.TLabel").pack(side="left", padx=(0, 6))
+            ttk.Label(head, text=title, style="Head.TLabel").pack(side="left")
+        return box, head
+
+    def _row(self, parent, pady=(0, 4)):
+        f = ttk.Frame(parent)
+        f.pack(fill="x", pady=pady)
+        return f
+
+    def _menu_button(self, parent, text, items):
+        """누르면 항목이 펼쳐지는 단추 (자주 쓰지 않는 기능을 모아 둔다)."""
+        mb = ttk.Menubutton(parent, text=text, width=4)
+        menu = tk.Menu(mb, tearoff=0)
+        for label, cmd in items:
+            menu.add_command(label=label, command=cmd)
+        mb["menu"] = menu
+        return mb
+
+    def _status_row(self, parent):
+        """측정 상태 + 중단 단추."""
+        row = self._row(parent, pady=(2, 0))
+        # 중단 단추는 busy 위젯으로 등록하면 안 된다 (측정 중에 눌러야 하므로)
+        btn = ttk.Button(row, text="■ 측정 중단", command=self.abort_measurement)
+        btn.pack(side="right", fill="y")
+        btn.state(["disabled"])
+        lbl = tk.Label(row, text="○ 대기", anchor="w", justify="left", padx=6, pady=4,
+                       font=("", 9, "bold"), fg="#666",
+                       wraplength=int(215 * self.theme.get("scale", 1.0)), height=2)
+        lbl.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        return lbl, btn
+
+    def _left_column(self, frame):
+        """왼쪽 조작 칸. 화면이 낮아도 측정 단추가 잘리지 않게 아래 칸을 먼저 놓는다."""
+        left = ttk.Frame(frame, width=int(388 * self.theme.get("scale", 1.0)))
+        left.pack(side="left", fill="y", padx=(0, 10))
+        left.pack_propagate(False)
+        bottom = ttk.Frame(left)
+        upper = ttk.Frame(left)
+        return left, upper, bottom
+
+    def _pack_left(self, left, upper, bottom):
+        """공간이 넉넉하면 위에서부터 이어 붙이고, 모자라면 측정 칸을 바닥에 고정한다."""
+        def place(_e=None):
+            tight = upper.winfo_reqheight() + bottom.winfo_reqheight() > left.winfo_height() > 1
+            want = "bottom" if tight else "top"
+            if getattr(left, "_side", None) == want:
+                return
+            left._side = want
+            upper.pack_forget()
+            bottom.pack_forget()
+            if tight:
+                bottom.pack(side="bottom", fill="x")
+                upper.pack(side="top", fill="both", expand=True)
+            else:
+                upper.pack(side="top", fill="x")
+                bottom.pack(side="top", fill="x")
+        left.bind("<Configure>", place)
+        upper.bind("<Configure>", place)
+        left._side = "top"
+        upper.pack(side="top", fill="x")
+        bottom.pack(side="top", fill="x")
+
+    def _entry(self, parent, label, var, width=6, unit=""):
+        ttk.Label(parent, text=label, style="Muted.TLabel").pack(side="left")
+        e = ttk.Entry(parent, textvariable=var, width=width)
+        e.pack(side="left", padx=(4, 3 if unit else 10))
+        if unit:
+            ttk.Label(parent, text=unit, style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        return e
+
+    def _export_box(self, parent, name_lbl_text, dir_var, choose, open_, export, readonly=False):
+        """오른쪽 아래 내보내기 구획. 파일명 라벨을 돌려준다."""
+        reg = self._register_busy_widget
+        box = ttk.Frame(parent)
+        box.pack(side="bottom", fill="x", pady=(6, 0))
+        self._line(box).pack(fill="x", pady=(0, 6))
+        ttk.Label(box, text="내보내기", style="Head.TLabel").pack(anchor="w")
+        lbl = ttk.Label(box, text=name_lbl_text, foreground="#555", justify="left",
+                        wraplength=int(270 * self.theme.get("scale", 1.0)))
+        lbl.pack(anchor="w", pady=(2, 3))
+        ttk.Entry(box, textvariable=dir_var, state="readonly" if readonly else "normal").pack(fill="x")
+        row = self._row(box, pady=(4, 4))
+        for k, (text, cmd) in enumerate((("폴더 선택...", choose), ("폴더 열기", open_))):
+            b = ttk.Button(row, text=text, style="Small.TButton", command=cmd)
+            b.pack(side="left", fill="x", expand=True, padx=(0 if k == 0 else 4, 0))
+            if readonly:
+                reg(b)
+        reg(ttk.Button(box, text="엑셀 내보내기", style="Accent.TButton", command=export)).pack(fill="x")
+        return lbl
 
     # ---------- 연결 ----------
     # ⚠ 아래 두 핸들러는 `except Exception`이 아니라 `except BaseException`을
@@ -1522,7 +1635,7 @@ class App(tk.Tk):
                     "Keithley 연결 해제",
                     "Keithley 4200 연결을 해제할까요?\n\n"
                     "해제해도 지금까지 측정한 트레이스는 남아 있고,\n"
-                    "'Keithley 연결'을 다시 눌러 재연결할 수 있습니다.",
+                    "'4200 연결'을 다시 눌러 재연결할 수 있습니다.",
                     icon="question", default="no"):
                 return
             self.disconnect_smu()
@@ -1582,23 +1695,10 @@ class App(tk.Tk):
             self.disconnect_smu()
 
     def _refresh_conn_ui(self):
-        """연결 상태에 맞게 버튼 글자와 상태 표시를 갱신한다."""
-        if self.smu is None:
-            self.conn_status.config(text="● Keithley 미연결", foreground="gray")
-            self.smu_btn.config(text="Keithley 연결")
-        else:
-            self.conn_status.config(text="● Keithley 연결됨", foreground=UI_OK)
-            self.smu_btn.config(text="Keithley 연결 해제")
-
-        if self.led is None:
-            self.led_status.config(text="● BioLED 미연결", foreground="gray")
-            self.led_btn.config(text="BioLED 연결")
-        else:
-            nch = self.led.channels
-            self.led_status.config(
-                text=f"● BioLED 연결됨 (ch 1~{nch})" if nch else "● BioLED 연결됨",
-                foreground=UI_OK)
-            self.led_btn.config(text="BioLED 연결 해제")
+        """연결 상태에 맞게 오른쪽 위 단추를 갱신한다."""
+        for btn, dev, name in ((self.smu_btn, self.smu, "4200"), (self.led_btn, self.led, "BioLED")):
+            btn.config(text=f"● {name}" if dev is not None else f"○ {name} 연결",
+                       style="On.TButton" if dev is not None else "TButton")
         self._refresh_live_state()
 
     def _warn_channel_mapping(self, nch):
@@ -1622,14 +1722,14 @@ class App(tk.Tk):
                if wl in PRETTY_LABEL and info.get("channel", 0) > nch]
         if bad:
             self.log(f"[LED] ⚠ 이 장비는 채널이 {nch}개뿐인데 다음 파장이 그보다 큰 번호로 "
-                    f"배정돼 있습니다: {', '.join(bad)} — 상단 'LED 포트 배정'에서 고치세요.")
+                    f"배정돼 있습니다: {', '.join(bad)} — 설정 탭의 'LED 포트 배정'에서 고치세요.")
 
     # ======================================================
-    # 탭 0 · 사용법
+    #  사용법
     # ======================================================
     def _build_tab_help(self):
         frame = ttk.Frame(self.nb, padding=10)
-        self.nb.add(frame, text="0. 사용법")
+        self.nb.add(frame, text="사용법")
 
         box = ttk.Frame(frame)
         box.pack(fill="both", expand=True)
@@ -1645,17 +1745,42 @@ class App(tk.Tk):
         text.config(state="disabled")
 
     # ======================================================
-    # 탭 1 · SMU 구성
+    # 설정 탭 · SMU 구성
     # ======================================================
-    def _build_tab_smu(self):
-        frame = ttk.Frame(self.nb, padding=10)
-        self.nb.add(frame, text="1. SMU 구성")
+    def _build_tab_setup(self):
+        """자주 바꾸지 않는 설정: SMU 구성, 스윕·Range, 광원 공통."""
+        tab = ttk.Frame(self.nb, padding=10)
+        self.nb.add(tab, text="장비 · 측정 설정")
+        self._setup_tab = tab
+        left, right = ttk.Frame(tab), ttk.Frame(tab)
+        left.pack(side="left", fill="y", anchor="n")
+        self._line(tab).pack(side="left", fill="y", padx=14)
+        right.pack(side="left", fill="both", expand=True, anchor="n")
+        self._build_smu_panel(left)
+        self._build_light_panel(left)
+        self._build_measure_panel(right)
 
-        cols = ("ch", "use", "vname", "iname", "mode", "func", "const_v", "const_c")
+    def _build_light_panel(self, parent):
+        self._line(parent).pack(fill="x", pady=(10, 10))
+        ttk.Label(parent, text="광원 · 연결", style="Head.TLabel").pack(anchor="w", pady=(0, 4))
+        row = self._row(parent)
+        ttk.Button(row, text="LED 포트 배정", command=self.edit_led_channels).pack(side="left")
+        self._register_busy_widget(ttk.Button(
+            row, text="OD별 Range I 설정", command=self.edit_od_ranges)).pack(side="left", padx=6)
+        self._register_busy_widget(ttk.Button(
+            row, text="장비 연결 모두 해제", command=self.disconnect_all)).pack(side="left")
+        row = self._row(parent, pady=(4, 0))
+        self._entry(row, "광원 서서히 켜기", self.led_ramp_var, 6, "초 (0 = 바로 켜기, 최대 5)")
+
+    def _build_smu_panel(self, parent):
+        ttk.Label(parent, text="SMU 구성", style="Head.TLabel").pack(anchor="w", pady=(0, 4))
+        frame = ttk.Frame(parent)
+        frame.pack(anchor="w")
+
         headers = ["채널", "사용", "전압이름", "전류이름", "소스모드", "소스함수",
-                   "Const 출력값", "Const 컴플라이언스(A)"]
+                   "고정 출력값", "고정 컴플(A)"]
         for j, h in enumerate(headers):
-            ttk.Label(frame, text=h, font=("", 9, "bold")).grid(row=0, column=j, padx=3, pady=3)
+            ttk.Label(frame, text=h, style="Muted.TLabel").grid(row=0, column=j, padx=3, pady=3)
 
         self.smu_rows = []
         chans = self.station_cfg["smu_channels"]
@@ -1668,9 +1793,9 @@ class App(tk.Tk):
             use_var = tk.BooleanVar(value=c["enabled"])
             ttk.Checkbutton(frame, variable=use_var).grid(row=r, column=1)
             vname_var = tk.StringVar(value=c["vname"])
-            ttk.Entry(frame, textvariable=vname_var, width=8).grid(row=r, column=2)
+            ttk.Entry(frame, textvariable=vname_var, width=7).grid(row=r, column=2)
             iname_var = tk.StringVar(value=c["iname"])
-            ttk.Entry(frame, textvariable=iname_var, width=8).grid(row=r, column=3)
+            ttk.Entry(frame, textvariable=iname_var, width=7).grid(row=r, column=3)
             mode_var = tk.StringVar(value=mode_opts[c["mode"] - 1])
             mode_cb = ttk.Combobox(frame, textvariable=mode_var, values=mode_opts,
                                    width=10, state="readonly")
@@ -1680,9 +1805,9 @@ class App(tk.Tk):
                                    width=11, state="readonly")
             func_cb.grid(row=r, column=5)
             cv_var = tk.DoubleVar(value=c.get("const_value", 0.0))
-            ttk.Entry(frame, textvariable=cv_var, width=10).grid(row=r, column=6)
+            ttk.Entry(frame, textvariable=cv_var, width=8).grid(row=r, column=6)
             cc_var = tk.DoubleVar(value=c.get("const_compliance", 1e-3))
-            ttk.Entry(frame, textvariable=cc_var, width=14).grid(row=r, column=7)
+            ttk.Entry(frame, textvariable=cc_var, width=9).grid(row=r, column=7)
 
             row = {"ch": c["ch"], "use": use_var, "vname": vname_var, "iname": iname_var,
                    "mode": mode_var, "func": func_var, "cv": cv_var, "cc": cc_var}
@@ -1748,83 +1873,71 @@ class App(tk.Tk):
     def _sweep_channel(self, chans):
         cands = [c for c in chans if c["enabled"] and c["func"] == 1]
         if not cands:
-            raise ValueError("VAR1(스윕) 채널이 설정되어 있지 않습니다 (탭1에서 확인).")
+            raise ValueError("VAR1(스윕) 채널이 설정되어 있지 않습니다 (설정 탭 SMU 구성에서 확인).")
         return cands[0]
 
     # ======================================================
-    # 탭 2 · 측정 설정
+    # 설정 탭 · 측정 설정
     # ======================================================
-    def _build_tab_measure(self):
-        frame = ttk.Frame(self.nb, padding=10)
-        self.nb.add(frame, text="2. 측정 설정")
-
+    def _build_measure_panel(self, frame):
         p = self._initial_measure_settings()
 
-        def sweep_block(parent, title, key, row0):
-            ttk.Label(parent, text=title, font=("", 9, "bold")).grid(
-                row=row0, column=0, sticky="w", pady=(8, 2))
-            v = {}
-            labels = ["시작 V", "종료 V", "스텝 V", "컴플라이언스 A"]
-            keys = ["start", "stop", "step", "compliance"]
-            for j, (lb, k) in enumerate(zip(labels, keys)):
-                ttk.Label(parent, text=lb).grid(row=row0 + 1, column=j, sticky="w")
-                var = tk.DoubleVar(value=p[key][k])
-                ttk.Entry(parent, textvariable=var, width=10).grid(row=row0 + 2, column=j, padx=3)
-                v[k] = var
-            return v
+        def title(text, pady=(10, 3)):
+            ttk.Label(frame, text=text, style="Head.TLabel").pack(anchor="w", pady=pady)
 
+        # 스윕 조건 세 가지를 표 하나로
+        title("스윕 조건", pady=(0, 4))
+        grid = ttk.Frame(frame)
+        grid.pack(anchor="w")
+        for j, h in enumerate(("시작 V", "종료 V", "스텝 V", "컴플라이언스 A"), start=1):
+            ttk.Label(grid, text=h, style="Muted.TLabel").grid(row=0, column=j, padx=3, sticky="w")
         self.mvars = {}
-        self.mvars["dark_neg"] = sweep_block(frame, "Dark 0→−1V", "dark_neg", 0)
-        self.mvars["dark_pos"] = sweep_block(frame, "Dark 0→+1V", "dark_pos", 3)
-        self.mvars["photo"] = sweep_block(frame, "광전류 −1→+1V (한번에)", "photo", 6)
+        for r, (key, text) in enumerate((("dark_neg", "Dark 0→−1V"), ("dark_pos", "Dark 0→+1V"),
+                                         ("photo", "광전류 (한번에)")), start=1):
+            ttk.Label(grid, text=text).grid(row=r, column=0, sticky="w", padx=(0, 8), pady=2)
+            self.mvars[key] = {}
+            for j, k in enumerate(("start", "stop", "step", "compliance"), start=1):
+                var = tk.DoubleVar(value=p[key][k])
+                ttk.Entry(grid, textvariable=var, width=10 if k == "compliance" else 8).grid(row=r, column=j, padx=3, pady=2)
+                self.mvars[key][k] = var
+        row = self._row(frame, pady=(5, 0))
+        ttk.Label(row, text="스윕 타입").pack(side="left")
+        self.sweep_type_var = tk.StringVar(value=SWEEP_OPTS[p["sweep_type"] - 1])
+        ttk.Combobox(row, textvariable=self.sweep_type_var, values=SWEEP_OPTS,
+                     width=10, state="readonly").pack(side="left", padx=(6, 0))
 
-        r = 9
-        ttk.Label(frame, text="스윕 타입", font=("", 9, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
-        sweep_opts = SWEEP_OPTS
-        self.sweep_type_var = tk.StringVar(value=sweep_opts[p["sweep_type"] - 1])
-        ttk.Combobox(frame, textvariable=self.sweep_type_var, values=sweep_opts,
-                    width=10, state="readonly").grid(row=r, column=1, sticky="w")
-
-        r += 1
-        ttk.Label(frame, text="적분시간(IT)", font=("", 9, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
-        it_opts = IT_OPTS
-        self.it_mode_var = tk.StringVar(value=it_opts[p["integration"]["mode"] - 1])
-        it_cb = ttk.Combobox(frame, textvariable=self.it_mode_var, values=it_opts,
-                             width=10, state="readonly")
-        it_cb.grid(row=r + 1, column=0, sticky="w")
-        ttk.Label(frame, text="지연계수(0~100)").grid(row=r + 1, column=1)
-        self.it_delay_var = tk.DoubleVar(value=p["integration"]["delay"])
-        ttk.Entry(frame, textvariable=self.it_delay_var, width=8).grid(row=r + 1, column=2)
-        ttk.Label(frame, text="필터계수(0~100)").grid(row=r + 1, column=3)
-        self.it_filter_var = tk.DoubleVar(value=p["integration"]["filter"])
-        ttk.Entry(frame, textvariable=self.it_filter_var, width=8).grid(row=r + 1, column=4)
-        ttk.Label(frame, text="A/D 적분(PLC)").grid(row=r + 1, column=5)
-        self.it_plc_var = tk.DoubleVar(value=p["integration"]["plc"])
-        ttk.Entry(frame, textvariable=self.it_plc_var, width=8).grid(row=r + 1, column=6)
-
-        r += 2
-        ttk.Label(frame, text="분해능(RS, 3~7 digits)", font=("", 9, "bold")).grid(
-            row=r, column=0, sticky="w", pady=(10, 2))
+        title("적분시간 · 분해능")
+        row = self._row(frame)
+        self.it_mode_var = tk.StringVar(value=IT_OPTS[p["integration"]["mode"] - 1])
+        ttk.Combobox(row, textvariable=self.it_mode_var, values=IT_OPTS,
+                     width=22, state="readonly").pack(side="left", padx=(0, 12))
+        ttk.Label(row, text="분해능 (3~7자리)").pack(side="left")
         self.resolution_var = tk.IntVar(value=p["resolution_digits"])
-        ttk.Spinbox(frame, from_=3, to=7, textvariable=self.resolution_var, width=6).grid(
-            row=r + 1, column=0, sticky="w")
+        ttk.Spinbox(row, from_=3, to=7, textvariable=self.resolution_var, width=4).pack(
+            side="left", padx=(6, 0))
+        row = self._row(frame)
+        self.it_delay_var = tk.DoubleVar(value=p["integration"]["delay"])
+        self.it_filter_var = tk.DoubleVar(value=p["integration"]["filter"])
+        self.it_plc_var = tk.DoubleVar(value=p["integration"]["plc"])
+        self._entry(row, "지연계수(0~100)", self.it_delay_var, 5)
+        self._entry(row, "필터계수(0~100)", self.it_filter_var, 5)
+        self._entry(row, "A/D 적분(PLC)", self.it_plc_var, 5)
 
-        r += 2
-        ttk.Label(frame, text="Range I", font=("", 9, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
-        range_opts = ["auto", "RI", "RG"]
+        title("Range I")
+        row = self._row(frame)
         self.range_mode_var = tk.StringVar(value=p["range_mode"])
-        ttk.Combobox(frame, textvariable=self.range_mode_var, values=range_opts,
-                    width=8, state="readonly").grid(row=r + 1, column=0, sticky="w")
+        ttk.Combobox(row, textvariable=self.range_mode_var, values=["auto", "RI", "RG"],
+                     width=6, state="readonly").pack(side="left")
         range_val_opts = [RANGE_LABELS[v] for v in FIXED_RANGES_A]
         self.range_val_var = tk.StringVar(value=RANGE_LABELS.get(p["range_A"], range_val_opts[0]))
-        ttk.Combobox(frame, textvariable=self.range_val_var, values=range_val_opts,
-                    width=10, state="readonly").grid(row=r + 1, column=1, sticky="w")
+        ttk.Combobox(row, textvariable=self.range_val_var, values=range_val_opts,
+                     width=8, state="readonly").pack(side="left", padx=6)
         self.range_dark_same_var = tk.BooleanVar(value=p["range_dark_same"])
-        ttk.Checkbutton(frame, text="Dark도 동일 Range 적용",
-                        variable=self.range_dark_same_var).grid(row=r + 1, column=2, columnspan=2, sticky="w")
-
-        self.rc_note_lbl = ttk.Label(frame, foreground="#555", wraplength=900, justify="left", text="")
-        self.rc_note_lbl.grid(row=r + 2, column=0, columnspan=7, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(row, text="Dark도 동일 Range 적용",
+                        variable=self.range_dark_same_var).pack(side="left", padx=(6, 0))
+        self.rc_note_lbl = ttk.Label(frame, foreground="#555", justify="left", text="",
+                                     wraplength=int(470 * self.theme.get("scale", 1.0)))
+        self.rc_note_lbl.pack(anchor="w", pady=(2, 0))
 
         # Range ↔ 컴플라이언스 양방향 자동 보정 (KITE와 동일한 동작).
         # 위젯이 다 만들어진 뒤에 연결해야 초기화 도중 콜백이 터지지 않는다.
@@ -1835,21 +1948,17 @@ class App(tk.Tk):
                 "write", lambda *_: self._sync_range_compliance("compliance"))
         self._sync_range_compliance("init")
 
-        # ⚠ rc_note_lbl이 r+2를 쓰므로 여기서는 r+3부터 시작해야 한다.
-        # 예전엔 r += 2 여서 프리셋 줄이 안내문과 **같은 grid 칸**에 겹쳐
-        # 두 번째 줄이 가려졌다(줄바꿈 이후가 안 보이던 원인).
-        r += 3
-        btns = ttk.Frame(frame)
-        btns.grid(row=r, column=0, columnspan=7, pady=14, sticky="w")
-        ttk.Label(btns, text="프리셋:").pack(side="left")
+        title("측정 설정 프리셋")
+        row = self._row(frame)
         self.preset_name_var = tk.StringVar(value=self.presets_cfg["active_preset"])
-        self.preset_combo = ttk.Combobox(btns, textvariable=self.preset_name_var,
+        self.preset_combo = ttk.Combobox(row, textvariable=self.preset_name_var,
                                          values=list(self.presets_cfg["presets"].keys()),
-                                         width=16, state="readonly")
-        self.preset_combo.pack(side="left", padx=4)
-        ttk.Button(btns, text="불러오기", command=self.load_preset).pack(side="left", padx=4)
-        ttk.Button(btns, text="다른 이름으로 저장", command=self.save_preset_as).pack(side="left", padx=4)
-        ttk.Button(btns, text="현재 프리셋에 저장", command=self.save_preset).pack(side="left", padx=4)
+                                         width=11, state="readonly")
+        self.preset_combo.pack(side="left")
+        for text, cmd in (("불러오기", self.load_preset), ("현재 프리셋에 저장", self.save_preset),
+                          ("다른 이름으로 저장", self.save_preset_as)):
+            ttk.Button(row, text=text, style="Small.TButton", width=-1,
+                       command=cmd).pack(side="left", padx=(6, 0))
 
     def _current_range_A(self):
         for r in FIXED_RANGES_A:
@@ -1944,7 +2053,7 @@ class App(tk.Tk):
         }
 
     def _initial_measure_settings(self):
-        """탭 2 입력칸의 시작값: 마지막으로 쓴 값(last_used)이 있으면 그것, 없거나
+        """설정 탭 입력칸의 시작값: 마지막으로 쓴 값(last_used)이 있으면 그것, 없거나
         일부 키가 빠졌으면 활성 프리셋(없으면 코드 기본값)으로 메운다."""
         base = self.presets_cfg["presets"].get(self.presets_cfg["active_preset"])
         if base is None:
@@ -1963,7 +2072,7 @@ class App(tk.Tk):
         return merged
 
     def _save_last_used(self):
-        """현재 탭 2 값을 station_presets.json의 last_used에 자동 저장한다.
+        """현재 설정 탭 값을 station_presets.json의 last_used에 자동 저장한다.
         측정 시작 때와 창을 닫을 때 호출 — 입력칸이 비어 있는 등 값을 못 읽는
         상태면 조용히 건너뛴다(저장 실패가 측정을 막으면 안 된다)."""
         try:
@@ -2019,98 +2128,68 @@ class App(tk.Tk):
         self.log(f"[프리셋] '{name}' 불러옴")
 
     # ======================================================
-    # 탭 3 · 측정 실행
+    # I-V 탭 · 측정 실행
     # ======================================================
     def _build_tab_run(self):
         frame = ttk.Frame(self.nb, padding=10)
-        self.nb.add(frame, text="3. 측정 실행")
+        self.nb.add(frame, text="I-V 측정")
         self._run_tab = frame
+        reg = self._register_busy_widget
+        left, upper, bottom = self._left_column(frame)
 
-        top = ttk.Frame(frame)
-        top.pack(fill="x")
-        ttk.Label(top, text="샘플명").grid(row=0, column=0, sticky="w")
+        # ---- 세션 ----
+        row = self._row(upper)
+        ttk.Label(row, text="샘플명", style="Muted.TLabel").pack(side="left", padx=(0, 5))
         self.sample_name_var = tk.StringVar(value=self.station_cfg["sample_name"])
-        ttk.Entry(top, textvariable=self.sample_name_var, width=20).grid(row=0, column=1, padx=4)
-        self._register_busy_widget(ttk.Button(top, text="새 세션 시작", style="Accent.TButton",
-                                              command=self.start_session)
-        ).grid(row=0, column=2, padx=6)
-        self.session_lbl = ttk.Label(top, text="세션: (없음)")
-        self.session_lbl.grid(row=0, column=3, padx=10)
+        reg(ttk.Button(row, text="새 세션 시작", style="Accent.TButton",
+                       command=self.start_session)).pack(side="right")
+        ttk.Entry(row, textvariable=self.sample_name_var, width=8).pack(
+            side="left", fill="x", expand=True, padx=(0, 6))
+        self.session_lbl = ttk.Label(upper, text="세션: (없음)", style="Muted.TLabel")
+        self.session_lbl.pack(anchor="w", pady=(0, 3))
 
-        # Dark 버튼은 별도 LabelFrame 없이 세션 줄에 붙인다 — 세로 공간을 아껴
-        # 그래프에 넘겨주기 위함(예전엔 이 프레임 하나가 60px 가까이 먹었다).
-        ttk.Separator(top, orient="vertical").grid(row=0, column=4, sticky="ns", padx=10)
-        self._register_busy_widget(ttk.Button(
-            top, text="Dark 0→−1V 측정",
-            command=lambda: self._run_worker(self._measure_dark, "neg", what="Dark 0→−1V"))
-        ).grid(row=0, column=5, padx=3)
-        self._register_busy_widget(ttk.Button(
-            top, text="Dark 0→+1V 측정",
-            command=lambda: self._run_worker(self._measure_dark, "pos", what="Dark 0→+1V"))
-        ).grid(row=0, column=6, padx=3)
-        # 광전류와 같은 방식(−1→+1V 한 번에, 탭2 '광전류' 스윕 설정 그대로)으로 재는
-        # Dark. 반반 Dark와 한 번에 잰 광전류는 스윕 방향이 달라 빼기에 오프셋이
-        # 생길 수 있어서 광전류와 동일 조건의 Dark를 따로 재는 용도다.
-        self._register_busy_widget(ttk.Button(
-            top, text="Dark 한번에 (광전류 조건)",
-            command=lambda: self._run_worker(self._measure_dark, "same", what="Dark 한번에"))
-        ).grid(row=0, column=7, padx=3)
-        # 지금 측정 중인지 항상 보이게 (측정 중에는 조작 버튼이 잠긴다)
-        # 진행 문구("경과 s / 예상 N점")가 길어서 같은 줄에 두면 오른쪽 버튼에 가려지거나
-        # 잘리므로, 버튼 줄 아래에 한 줄을 통째로 써서 전체 문구가 항상 보이게 한다.
-        self.busy_lbl = tk.Label(top, text="○ 대기", anchor="w",
-                                 font=("", 9, "bold"), fg="#666")
-        self.busy_lbl.grid(row=1, column=0, columnspan=9, sticky="we", pady=(4, 0))
-        # 측정 중에만 활성화되는 중단 버튼 (busy 위젯으로 등록하면 안 된다 —
-        # 측정 중에 잠겨버려서 정작 눌러야 할 때 못 누른다)
-        self.abort_btn = ttk.Button(top, text="■ 측정 중단", command=self.abort_measurement)
-        self.abort_btn.grid(row=0, column=8, padx=(14, 2))
-        self.abort_btn.state(["disabled"])
-        self._busy_lbl_bg = self.busy_lbl.cget("background")
-
-        light_frame = ttk.LabelFrame(frame, text="광전류 (−1→+1V, 한번에)", padding=8)
-        light_frame.pack(fill="x", pady=(6, 4))
-        ttk.Label(light_frame, text="파장(브래킷 코드)").grid(row=0, column=0, sticky="w")
+        # ---- 광원 A ----
+        box, head = self._section(upper, "BioLED", "A")
+        # 지금 실제로 빛이 나오고 있는지를 항상 표시 (버튼만으로는 상태를 알 수 없음)
+        self.live_state_lbl = tk.Label(head, text="○ 꺼짐", anchor="e",
+                                       font=("", 9, "bold"), fg="#666")
+        self.live_state_lbl.pack(side="right")
+        row = self._row(box)
         self.wl_var = tk.StringVar(value=WL_DISPLAY[WAVELENGTHS[0]])
-        ttk.Combobox(light_frame, textvariable=self.wl_var,
-                    values=[WL_DISPLAY[wl] for wl in WAVELENGTHS],
-                    width=10, state="readonly").grid(row=0, column=1, padx=4, pady=2)
-        ttk.Label(light_frame, text="OD(ND필터)").grid(row=0, column=2, sticky="w")
+        ttk.Combobox(row, textvariable=self.wl_var, values=[WL_DISPLAY[wl] for wl in WAVELENGTHS],
+                     width=8, state="readonly").pack(side="left")
         self.od_var = tk.StringVar(value=DEFAULT_OD)
-        self.od_combo = ttk.Combobox(light_frame, textvariable=self.od_var, width=8)
-        self.od_combo.grid(row=0, column=3, padx=4, pady=2)
-        ttk.Label(light_frame, text="세기 프리셋").grid(row=0, column=4, sticky="w")
+        self.od_combo = ttk.Combobox(row, textvariable=self.od_var, width=5)
+        self.od_combo.pack(side="left", padx=5)
         self.preset_pct_var = tk.StringVar()
-        self.pct_combo = ttk.Combobox(light_frame, textvariable=self.preset_pct_var,
-                                      width=14, state="readonly")
-        self.pct_combo.grid(row=0, column=5, padx=4, pady=2)
+        self._menu_button(row, "편집", (
+            ("현재 세기를 새 프리셋으로...", self.add_led_preset),
+            ("고른 프리셋 수정...", self.edit_led_preset),
+            ("고른 프리셋 삭제", self.delete_led_preset))).pack(side="right", padx=(5, 0))
+        self.pct_combo = ttk.Combobox(row, textvariable=self.preset_pct_var, width=10, state="readonly")
+        self.pct_combo.pack(side="left", fill="x", expand=True)
         # 변수 trace가 아니라 <<ComboboxSelected>>로 거는 이유는 _on_preset_selected 참고.
         self.pct_combo.bind("<<ComboboxSelected>>", self._on_preset_selected)
-        self._register_busy_widget(ttk.Button(
-            light_frame, text="선택 광원 I-V 측정", style="Accent.TButton",
-            command=lambda: self._run_worker(self._measure_photo, what="광전류 I-V"))
-        ).grid(row=0, column=6, padx=(16, 0), pady=2)
-        self.od_range_btn = ttk.Button(light_frame, command=self.edit_od_ranges)
-        self._register_busy_widget(self.od_range_btn).grid(row=0, column=7, padx=(8, 0), pady=2)
 
-        def show_range(*_):
-            auto = self.range_mode_var.get() == "auto"
-            self.od_range_btn.config(
-                text=f"Range I: {'auto' if auto else self.range_val_var.get()} (OD별 설정)")
-        self.range_val_var.trace_add("write", show_range)
-        self.range_mode_var.trace_add("write", show_range)
-        show_range()
-
-        # ---- 실시간 세기 조절 (파워미터 보면서 맞추고 그대로 프리셋 저장) ----
-        live = ttk.LabelFrame(light_frame, text="실시간 세기 조절", padding=6)
-        live.grid(row=1, column=0, columnspan=8, sticky="ew", pady=(6, 2))
-
+        # 실시간 세기 조절 (파워미터 보면서 맞추고 그대로 프리셋 저장)
+        row = self._row(box, pady=0)
+        self.live_off_btn = ttk.Button(row, text="끄기", style="Small.TButton", width=4, command=self.live_off)
+        self.live_off_btn.pack(side="right", padx=(3, 0))
+        self.live_on_btn = ttk.Button(row, text="켜기", style="Small.TButton", width=4, command=self.live_on)
+        self.live_on_btn.pack(side="right")
+        ttk.Label(row, text="%").pack(side="right", padx=(2, 5))
         self.live_pct_var = tk.DoubleVar(value=0.0)
-        self.live_scale = ttk.Scale(live, from_=0.0, to=100.0, orient="horizontal",
-                                    variable=self.live_pct_var, length=260,
-                                    takefocus=True,
+        # Spinbox는 위/아래 화살표키가 기본 동작이라 미세조정에 유리.
+        # 슬라이더(드래그)와 같은 변수를 공유해 양쪽이 항상 동기화된다.
+        self.live_spin = ttk.Spinbox(row, from_=0.0, to=100.0, increment=0.1,
+                                     textvariable=self.live_pct_var, width=5,
+                                     style="Big.TSpinbox", format="%.1f",
+                                     command=self._apply_live_percent)
+        self.live_spin.pack(side="right")
+        self.live_scale = ttk.Scale(row, from_=0.0, to=100.0, orient="horizontal",
+                                    variable=self.live_pct_var, length=60, takefocus=True,
                                     command=lambda _v: self._on_live_scale())
-        self.live_scale.grid(row=0, column=0, padx=(0, 8), pady=2)
+        self.live_scale.pack(side="left", fill="x", expand=True, padx=(0, 6))
         # 클릭하면 포커스를 받아, 그 뒤 ↑↓키로 숫자칸과 똑같이 0.1 %씩 미세조정.
         # ⚠ 여기서 "break"를 돌려주면 ttk.Scale 본래의 클릭-드래그가 죽는다.
         self.live_scale.bind("<Button-1>", lambda e: self.live_scale.focus_set(), add="+")
@@ -2118,133 +2197,120 @@ class App(tk.Tk):
                              ("<Down>", -0.1), ("<Left>", -0.1)):
             self.live_scale.bind(_key, lambda e, d=_delta: self._on_live_scale_key(d))
 
-        # Spinbox는 위/아래 화살표키가 기본 동작이라 미세조정에 유리.
-        # 슬라이더(드래그)와 같은 변수를 공유해 양쪽이 항상 동기화된다.
-        # Big.TSpinbox = 화살표 버튼이 마우스로 집기 힘들 만큼 작아서 키운 스타일.
-        self.live_spin = ttk.Spinbox(live, from_=0.0, to=100.0, increment=0.1,
-                                     textvariable=self.live_pct_var, width=8,
-                                     style="Big.TSpinbox",
-                                     format="%.1f", command=self._apply_live_percent)
-        self.live_spin.grid(row=0, column=1, pady=2)
-        ttk.Label(live, text="%").grid(row=0, column=2, padx=(2, 10))
+        # ---- 광원 B ----
+        self._build_tl_box(upper)
 
-        self.live_on_btn = ttk.Button(live, text="켜기", width=6, command=self.live_on)
-        self.live_on_btn.grid(row=0, column=3, padx=2)
-        self.live_off_btn = ttk.Button(live, text="끄기", width=6, command=self.live_off)
-        self.live_off_btn.grid(row=0, column=4, padx=2)
-        # 지금 실제로 빛이 나오고 있는지를 항상 표시 (버튼만으로는 상태를 알 수 없음)
-        self.live_state_lbl = tk.Label(live, text="○ 꺼짐", width=22, anchor="w",
-                                       font=("", 9, "bold"), fg="#666")
-        self.live_state_lbl.grid(row=0, column=5, padx=(10, 4))
+        # ---- 공통 조건 ----
+        box, _ = self._section(upper)
+        row = self._row(box, pady=0)
+        ttk.Label(row, text="Range I", style="Muted.TLabel").pack(side="left")
+        ranges = [RANGE_LABELS[v] for v in FIXED_RANGES_A]
+        more = "OD별 설정..."
+        self.run_range_var = tk.StringVar()
+        cb = reg(ttk.Combobox(row, textvariable=self.run_range_var, width=10, state="readonly",
+                              values=["auto"] + ranges + [more]))
+        cb.pack(side="left", padx=(5, 0))
 
-        # 8:10 그래프는 '세로'가 병목이라 가로는 남는다 — 프리셋 버튼을 아랫줄로
-        # 내리지 않고 같은 줄에 붙여 세로 한 줄(약 30px)을 그래프에 돌려준다.
-        ttk.Separator(live, orient="vertical").grid(row=0, column=6, sticky="ns", padx=8)
-        ttk.Button(live, text="+ 현재 세기를 프리셋으로", command=self.add_led_preset
-                  ).grid(row=0, column=7, padx=2)
-        ttk.Button(live, text="프리셋 수정", command=self.edit_led_preset
-                  ).grid(row=0, column=8, padx=2)
-        ttk.Button(live, text="프리셋 삭제", command=self.delete_led_preset
-                  ).grid(row=0, column=9, padx=2)
+        def show_range(*_):
+            self.run_range_var.set("auto" if self.range_mode_var.get() == "auto"
+                                   else self.range_val_var.get())
 
-        ttk.Label(live, foreground="gray",
-                 text="슬라이더·숫자칸 클릭 후 ↑↓키로 0.1 %씩 조절. "
-                      "OD = ND 필터 값(OD0=필터 없음), 새 OD는 직접 입력."
-                 ).grid(row=1, column=0, columnspan=7, sticky="w", pady=(2, 0))
-        ramp = ttk.Frame(live)
-        ramp.grid(row=1, column=7, columnspan=3, sticky="e", pady=(2, 0))
-        ttk.Label(ramp, text="서서히 켜기(s), 0 = 바로").pack(side="left")
-        ttk.Entry(ramp, textvariable=self.led_ramp_var, width=5).pack(side="left", padx=(4, 0))
+        def pick_range(_e=None):
+            v = self.run_range_var.get()
+            show_range()                    # 창을 취소해도 지금 값이 보이게 되돌려 둔다
+            if v == more:
+                self.edit_od_ranges()
+            elif v == "auto":
+                self.range_mode_var.set("auto")
+            else:
+                if self.range_mode_var.get() == "auto":
+                    self.range_mode_var.set("RI")
+                self.range_val_var.set(v)
+        cb.bind("<<ComboboxSelected>>", pick_range)
+        self.range_val_var.trace_add("write", show_range)
+        self.range_mode_var.trace_add("write", show_range)
+        show_range()
+        ttk.Label(row, text="초", style="Muted.TLabel").pack(side="right")
+        reg(ttk.Entry(row, textvariable=self.tl_settle, width=5)).pack(side="right", padx=4)
+        ttk.Label(row, text="B 켠 뒤 대기", style="Muted.TLabel").pack(side="right")
 
-        # (실시간 조절 상태 변수는 __init__에서 초기화 — _build 도중 실패해도
-        #  destroy -> disconnect_all 경로에서 AttributeError가 안 나도록)
+        # ---- 측정 ----
+        box, _ = self._section(bottom, "측정")
+        for text, items, style in (
+                ("Dark", (("0→−1V", lambda: self._run_worker(self._measure_dark, "neg", what="Dark 0→−1V")),
+                          ("0→+1V", lambda: self._run_worker(self._measure_dark, "pos", what="Dark 0→+1V")),
+                          # 광전류와 같은 방식(설정 탭 '광전류' 스윕 설정 그대로)으로 재는 Dark.
+                          # 반반 Dark와 한 번에 잰 광전류는 스윕 방향이 달라 빼기에 오프셋이
+                          # 생길 수 있어서 광전류와 동일 조건의 Dark를 따로 재는 용도다.
+                          ("한번에", lambda: self._run_worker(self._measure_dark, "same", what="Dark 한번에"))),
+                 "TButton"),
+                ("광원", (("A", lambda: self._run_worker(self._measure_photo, what="광전류 I-V")),
+                          ("B", lambda: self.start_dual(["B"])),
+                          ("A+B", lambda: self.start_dual(["AB"]))), "Outline.TButton")):
+            row = self._row(box)
+            ttk.Label(row, text=text, style="Muted.TLabel", width=5).pack(side="left")
+            cells = ttk.Frame(row)
+            cells.pack(side="left", fill="x", expand=True)
+            for k, (label, cmd) in enumerate(items):
+                cells.columnconfigure(k, weight=1, uniform="m")
+                reg(ttk.Button(cells, text=label, style=style, command=cmd, width=6)).grid(
+                    row=0, column=k, sticky="ew", padx=(0 if k == 0 else 4, 0))
+        reg(ttk.Button(box, text="A → B → A+B 이어서 측정", style="Accent.TButton",
+                       command=lambda: self.start_dual(["A", "B", "AB"]))).pack(fill="x", pady=(0, 3))
+        self.busy_lbl, self.abort_btn = self._status_row(box)
+        self._busy_lbl_bg = self.busy_lbl.cget("background")
+        self._pack_left(left, upper, bottom)
 
         self.wl_var.trace_add("write", lambda *_: self._refresh_od_options())
         self.od_var.trace_add("write", lambda *_: self._refresh_led_presets())
         self._refresh_od_options()
         self._apply_od_range()
         self.od_var.trace_add("write", self._apply_od_range)
-        # ⚠ 내보내기 줄을 **mid보다 먼저** side="bottom"으로 배치한다.
-        # 이렇게 해야 tkinter가 이 줄의 높이를 먼저 확보하고 남은 공간을 그래프에
-        # 준다. 예전에는 이 컨트롤들이 목록 옆 버튼단 안에 있어서, 세로 공간이
-        # 모자라면 조용히 잘려 "내보내기 버튼이 없다"고 보였다.
-        export_bar = ttk.LabelFrame(frame, text="내보내기", padding=8)
-        export_bar.pack(fill="x", side="bottom", pady=(6, 0))
 
-        row1 = ttk.Frame(export_bar)
-        row1.pack(fill="x")
-        self._register_busy_widget(ttk.Button(row1, text="엑셀 내보내기",
-                                              style="Accent.TButton",
-                                              command=self.export_excel)
-        ).pack(side="left", padx=(0, 12))
-        self.bracket_lbl = ttk.Label(row1, text="브래킷: ", font=("", 9, "bold"))
-        self.bracket_lbl.pack(side="left", padx=(0, 16))
-
-        row2 = ttk.Frame(export_bar)
-        row2.pack(fill="x", pady=(4, 0))
-        ttk.Label(row2, text="저장 폴더:").pack(side="left")
-        # 저장 위치는 station_config.json에 남아서 다음 실행 때도 유지된다.
-        self.export_dir_var = tk.StringVar(
-            value=self.station_cfg.get("export_dir") or os.path.abspath("."))
-        ttk.Entry(row2, textvariable=self.export_dir_var, width=62).pack(side="left", padx=4)
-        ttk.Button(row2, text="폴더 선택...", command=self.choose_export_dir).pack(side="left", padx=2)
-        ttk.Button(row2, text="폴더 열기", command=self.open_export_dir).pack(side="left", padx=2)
-        self.filename_lbl = ttk.Label(export_bar, text="내보낼 파일명: (없음)", foreground="#555")
-        self.filename_lbl.pack(side="left")
-        self.sample_name_var.trace_add("write", lambda *_: self._refresh_trace_list())
-
-        # 목록 : 그래프 폭 배분을 사용자가 직접 조절할 수 있게 가로 PanedWindow로
-        # 묶는다(로그창과 같은 방식 — 가운데 구분선을 좌우로 드래그).
+        # ---- 그래프 | 목록·내보내기 (가운데 선을 드래그해 폭 조절) ----
         mid = ttk.PanedWindow(frame, orient="horizontal")
-        mid.pack(fill="both", expand=True, pady=8)
-
-        list_frame = ttk.LabelFrame(mid, text="측정된 트레이스 (가운데 선을 드래그해 폭 조절)", padding=8)
-        self.trace_tree = self._make_check_list(
-            list_frame, 8, lambda: self.session.traces if self.session else [],
-            self._refresh_trace_list)
-        self.trace_tree.pack(fill="both", expand=True, side="left")
-        btn_col = ttk.Frame(list_frame)
-        btn_col.pack(side="left", padx=8, fill="y")
-        ttk.Button(btn_col, text="보기/숨기기",
-            command=self.toggle_selected_visibility).pack(pady=2, fill="x")
-        self._register_busy_widget(ttk.Button(btn_col, text="삭제",
-            command=self.delete_selected_trace)).pack(pady=2, fill="x")
-        self._register_busy_widget(ttk.Button(btn_col, text="라벨 수정",
-            command=self.edit_selected_label)).pack(pady=2, fill="x")
-        self._register_busy_widget(ttk.Button(btn_col, text="위로 ▲",
-            command=lambda: self.move_selected(-1))).pack(pady=2, fill="x")
-        self._register_busy_widget(ttk.Button(btn_col, text="아래로 ▼",
-            command=lambda: self.move_selected(1))).pack(pady=2, fill="x")
-        ttk.Label(btn_col, text="줄 클릭 = 체크(☑)\n맨 위 ☐ = 전체 체크\n'그래프' 칸 클릭 =\n그 줄만 표시/숨김", foreground="gray",
-                 justify="left").pack(pady=(8, 0), anchor="w")
-
-        plot_frame = ttk.LabelFrame(mid, text="그래프 (누적, |I| 로그스케일, 10:8 비율)", padding=4)
-        # 기본 크기도 10:8(가로가 긴 형태)로 맞춘다. 창을 늘리거나 구분선을
-        # 옮겨도 실제 작도 영역은 _redraw_plot에서 다시 10:8로 맞춘다.
-        _sc = self.theme.get("scale", 1.0)
-        self.plot_canvas = tk.Canvas(plot_frame, width=int(440 * _sc), height=int(352 * _sc),
+        mid.pack(side="left", fill="both", expand=True)
+        sc = self.theme.get("scale", 1.0)
+        pf = ttk.Frame(mid)
+        self._log_hosts[frame] = pf
+        self.plot_canvas = tk.Canvas(pf, width=int(560 * sc), height=int(440 * sc),
                                      background="white",
                                      highlightthickness=1, highlightbackground="#ccc")
-        self.plot_canvas.pack(fill="both", expand=True)
         self.plot_canvas.bind("<Configure>", lambda e: self._redraw_plot())
+        side = ttk.Frame(mid, padding=(10, 0, 0, 0))
+        self.plot_canvas.pack(fill="both", expand=True)
+        mid.add(pf, weight=1)
+        mid.add(side, weight=0)
 
-        # 그래프 쪽에 가중치를 더 줘서 창을 키우면 그래프가 주로 커지게 한다.
-        # (사용자가 구분선을 드래그하면 그 위치가 우선)
-        mid.add(list_frame, weight=1)
-        mid.add(plot_frame, weight=3)
-
-        # 로그는 그래프 오른쪽에 세로로 길게 둔다 (예전 하단 배치는 노트북 화면에서
-        # 한두 줄만 보였다). 긴 문장은 칸 폭에 맞춰 줄바꿈한다.
-        log_frame = ttk.LabelFrame(mid, text="로그 (왼쪽 선을 드래그해 폭 조절)", padding=4)
-        run_scroll = ttk.Scrollbar(log_frame, orient="vertical")
-        self.run_log_text = tk.Text(log_frame, width=36, height=5, wrap="word",
-                                    yscrollcommand=run_scroll.set)
-        run_scroll.config(command=self.run_log_text.yview)
-        run_scroll.pack(side="right", fill="y")
-        self.run_log_text.pack(side="left", fill="both", expand=True)
-        mid.add(log_frame, weight=2)
-
-        self._build_tl_box()
+        self.export_dir_var = tk.StringVar(
+            value=self.station_cfg.get("export_dir") or os.path.abspath("."))
+        self.filename_lbl = self._export_box(side, "파일명: (세션 없음)", self.export_dir_var,
+                                             self.choose_export_dir, self.open_export_dir,
+                                             self.export_excel)
+        self.sample_name_var.trace_add("write", lambda *_: self._refresh_trace_list())
+        head = self._row(side, pady=(0, 3))
+        ttk.Label(head, text="측정 목록", style="Head.TLabel").pack(side="left")
+        self.bracket_lbl = ttk.Label(head, text="", style="Muted.TLabel")
+        self.bracket_lbl.pack(side="right")
+        btns = ttk.Frame(side)
+        btns.pack(side="bottom", fill="x", pady=(4, 0))
+        for k in range(6):
+            btns.columnconfigure(k, weight=1, uniform="b")
+        for r, c, span, text, cmd, lock in (
+                (0, 0, 3, "보기/숨기기", self.toggle_selected_visibility, False),
+                (0, 3, 3, "라벨 수정", self.edit_selected_label, True),
+                (1, 0, 2, "위로 ▲", lambda: self.move_selected(-1), True),
+                (1, 2, 2, "아래로 ▼", lambda: self.move_selected(1), True),
+                (1, 4, 2, "삭제", self.delete_selected_trace, True)):
+            b = ttk.Button(btns, text=text, style="Small.TButton", command=cmd, width=6)
+            b.grid(row=r, column=c, columnspan=span, sticky="ew", padx=2, pady=2)
+            if lock:
+                reg(b)
+        ttk.Label(side, text="줄 클릭 = 체크,  '그래프' 칸 클릭 = 표시/숨김",
+                  style="Muted.TLabel").pack(side="bottom", anchor="w", pady=(3, 0))
+        self.trace_tree = self._make_check_list(
+            side, 6, lambda: self.session.traces if self.session else [], self._refresh_trace_list)
+        self.trace_tree.pack(fill="both", expand=True)
 
     def _wl_key(self):
         """콤보박스에는 '8: 940 nm'처럼 브래킷 코드 번호를 붙여 보여주지만,
@@ -2283,7 +2349,7 @@ class App(tk.Tk):
         return label if label in valid else None
 
     def _apply_od_range(self, *_):
-        """탭 3에서 고른 OD에 정해 둔 Range I를 탭 2에 넣는다 (정한 값이 없으면 그대로)."""
+        """I-V 탭에서 고른 OD에 정해 둔 Range I를 설정 탭에 넣는다 (정한 값이 없으면 그대로)."""
         od = self.od_var.get().strip() or DEFAULT_OD
         label = self._od_range(od)
         if label is None:
@@ -2314,14 +2380,14 @@ class App(tk.Tk):
             self.log(f"[설정] {od} → Range I {label} (OD별 설정)")
 
     def _apply_it_od_range(self, *_):
-        """탭 4: 다크 모드면 다크용, 광원 모드면 고른 OD의 Range I를 넣는다."""
+        """I-T 탭: 다크 모드면 다크용, 광원 모드면 고른 OD의 Range I를 넣는다."""
         dark = self.it_mode_sel.get() == "dark"
         label = self._od_range(OD_RANGE_DARK if dark else self.it_od_var.get())
         if label is not None and label != self.it_range_var.get():
             self.it_range_var.set(label)
 
     def edit_od_ranges(self):
-        """OD마다 쓸 Range I를 한 번에 정해 두는 창 (탭 3·탭 4 공용)."""
+        """OD마다 쓸 Range I를 한 번에 정해 두는 창 (I-V 탭·I-T 탭 공용)."""
         top = tk.Toplevel(self)
         top.title("OD별 Range I 설정")
         top.transient(self)
@@ -2329,8 +2395,8 @@ class App(tk.Tk):
         ttk.Label(top, text="OD를 고르면 여기서 정한 Range I가 자동으로 들어갑니다.",
                   style="H2.TLabel").pack(padx=14, pady=(14, 2), anchor="w")
         ttk.Label(top, justify="left", style="Muted.TLabel",
-                  text="· OD 값은 I-V(탭 3)와 광원 I-T(탭 4)에 함께 쓰입니다.\n"
-                       "· I-V 다크는 탭 3에서 고른 OD의 Range로 측정됩니다.\n"
+                  text="· OD 값은 I-V 측정과 광원 I-T 측정에 함께 쓰입니다.\n"
+                       "· I-V 다크는 I-V 탭에서 고른 OD의 Range로 측정됩니다.\n"
                        "· '지정 안 함'이면 OD를 바꿔도 Range가 바뀌지 않습니다."
                   ).pack(padx=14, pady=(0, 8), anchor="w")
         body = ttk.Frame(top)
@@ -2492,7 +2558,7 @@ class App(tk.Tk):
         if not hasattr(self, "live_state_lbl"):
             return
         if self.led is None:
-            self.live_state_lbl.config(text="○ BioLED 미연결", fg="#999")
+            self.live_state_lbl.config(text="○ 미연결", fg="#999")
             self.live_on_btn.state(["disabled"])
             self.live_off_btn.state(["disabled"])
             return
@@ -2500,7 +2566,7 @@ class App(tk.Tk):
         self.live_off_btn.state(["!disabled"])
         if self._live_is_on and self._live_wl:
             self.live_state_lbl.config(
-                text=f"● 출력 중  {PRETTY_LABEL[self._live_wl]} @ {self.live_pct_var.get():.1f}%",
+                text=f"● {PRETTY_LABEL[self._live_wl]}  {self.live_pct_var.get():.1f} %",
                 fg="#0a7d28")
             self.live_on_btn.state(["disabled"])   # 이미 켜져 있음
         else:
@@ -2509,7 +2575,7 @@ class App(tk.Tk):
 
     def live_on(self):
         if self.led is None:
-            messagebox.showwarning("미연결", "먼저 상단 'BioLED 연결'을 누르세요.")
+            messagebox.showwarning("미연결", "먼저 오른쪽 위 'BioLED 연결'을 누르세요.")
             return
         self._live_is_on = True
         if not self._apply_live_percent():
@@ -2518,7 +2584,7 @@ class App(tk.Tk):
             return
         wl = self._wl_key()
         self.log(f"[LED] {PRETTY_LABEL[wl]} 실시간 조절 켜짐 @ {self.live_pct_var.get():.1f}% "
-                "— 파워미터 보며 맞춘 뒤 '+ 현재 세기를 프리셋으로'")
+                "— 파워미터 보며 맞춘 뒤 '편집 → 현재 세기를 새 프리셋으로'")
         self._refresh_live_state()
 
     def live_off(self):
@@ -2553,7 +2619,7 @@ class App(tk.Tk):
                  style="H2.TLabel").pack(padx=14, pady=(14, 2), anchor="w")
         # 브래킷 코드와 헷갈리기 쉬워 차이를 명시한다(실제로 혼동 사례가 있었음)
         ttk.Label(top, justify="left", style="Muted.TLabel",
-                 text="※ 탭3 파장 목록의 '8: 940 nm' 같은 번호와는 다릅니다.\n"
+                 text="※ I-V 탭 파장 목록의 '8: 940 nm' 같은 번호와는 다릅니다.\n"
                       "   그 번호는 엑셀 파일명에 쓰이는 브래킷 코드이고,\n"
                       "   여기 번호는 BioLED 하드웨어의 출력 포트 번호입니다.\n"
                       "   LED 케이블을 다른 포트에 꽂았을 때만 바꾸면 됩니다."
@@ -2719,32 +2785,32 @@ class App(tk.Tk):
     def _refresh_trace_list(self):
         self.trace_tree.delete(*self.trace_tree.get_children())
         if not self.session:
-            self.filename_lbl.config(text="내보낼 파일명: (세션 없음)")
+            self.filename_lbl.config(text="파일명: (세션 없음)")
             self._redraw_plot()
             return
-        self._fill_check_list(self.trace_tree, self.session.traces)
+        self._fill_check_list(self.trace_tree, self.session.traces, self._trace_color)
         bracket = self.session.bracket_code()
         self.bracket_lbl.config(text=f"브래킷: {bracket}")
         # "엑셀 내보내기"를 누르면 실제로 저장될 이름을 미리 보여준다 —
         # (샘플명)[브래킷코드].xlsx 형식으로 자동 조합되며, 샘플명 칸을 고치면
         # 이 미리보기도 즉시 따라 바뀐다.
         name = self.sample_name_var.get().strip() or (self.session.sample_name if self.session else "")
-        self.filename_lbl.config(text=f"내보낼 파일명:  ({safe_filename(name)})[{bracket}].xlsx")
+        self.filename_lbl.config(text=f"파일명:  ({safe_filename(name)})[{bracket}].xlsx")
         self._redraw_plot()
 
-    # ---------- 체크 목록 (탭 3·탭 4 공용) ----------
+    # ---------- 체크 목록 (I-V 탭·I-T 탭 공용) ----------
     # 체크(☑)는 '버튼을 적용할 대상'이라는 뜻 하나로만 쓴다. 그래프에 보이는지는
     # 옆의 '그래프' 칸에 글자로 따로 보여준다.
     def _make_check_list(self, parent, height, get_traces, refresh):
+        sc = self.theme.get("scale", 1.0)
         tree = ttk.Treeview(parent, columns=("pick", "label", "range", "show"),
                             show="headings", height=height, selectmode="none")
-        for col, text, width, stretch in (("pick", "☐", 34, False), ("label", "라벨", 100, True),
-                                          ("range", "Range I", 66, False),
+        for col, text, width, stretch in (("pick", "☐", 30, False), ("label", "라벨", 110, True),
+                                          ("range", "Range I", 64, False),
                                           ("show", "그래프", 52, False)):
             tree.heading(col, text=text)
-            tree.column(col, width=width, minwidth=30, stretch=stretch,
+            tree.column(col, width=int(width * sc), minwidth=30, stretch=stretch,
                         anchor="w" if col == "label" else "center")
-        tree.tag_configure("hidden", foreground="#999")
         tree.tag_configure("checked", background="#fde3da")
 
         def click(event):
@@ -2768,11 +2834,18 @@ class App(tk.Tk):
         tree.bind("<Button-1>", click)
         return tree
 
-    def _fill_check_list(self, tree, traces):
+    @staticmethod
+    def _trace_color(idx, t):
+        return TRACE_COLORS.get(t["label"], FALLBACK_TRACE_COLORS[idx % len(FALLBACK_TRACE_COLORS)])
+
+    def _fill_check_list(self, tree, traces, color_of):
+        """color_of(번호, 트레이스) = 그래프의 선 색. 목록 글자도 같은 색으로 써서 짝을 보인다."""
         top = tree.yview()[0]       # 다시 그려도 스크롤 위치를 유지한다
         tree.delete(*tree.get_children())
-        for t in traces:
-            tags = [k for k in ("hidden", "checked") if t.get(k)]
+        for n, t in enumerate(traces):
+            color = "#aaa" if t.get("hidden") else color_of(n, t)
+            tree.tag_configure(f"c{color}", foreground=color)
+            tags = [f"c{color}"] + (["checked"] if t.get("checked") else [])
             tree.insert("", "end", tags=tags, values=(
                 "☑" if t.get("checked") else "☐", t["label"], t["range_i_str"],
                 "숨김" if t.get("hidden") else "표시"))
@@ -2904,6 +2977,19 @@ class App(tk.Tk):
             messagebox.showerror("내보내기 실패", str(e))
 
     # ---------- 그래프 (tkinter Canvas, numpy/matplotlib 없이) ----------
+    @staticmethod
+    def _draw_legend(c, items, x0, x1, em, font):
+        """그림 위쪽에 가로로 범례를 그리고, 그 아래 y좌표(작도 영역의 위 끝)를 준다."""
+        x, y = x0, em * 1.1
+        for label, color in items:
+            item = c.create_text(x + em * 2.2, y, text=label, anchor="w", font=font)
+            if c.bbox(item)[2] > x1 and x > x0:         # 자리가 모자라면 다음 줄로
+                x, y = x0, y + em * 1.6
+                c.coords(item, x + em * 2.2, y)
+            c.create_line(x, y, x + em * 1.7, y, fill=color, width=2)
+            x = c.bbox(item)[2] + em * 1.2
+        return int(y + em * 1.1)
+
     def _redraw_plot(self):
         c = self.plot_canvas
         c.delete("all")
@@ -2949,7 +3035,15 @@ class App(tk.Tk):
             return
 
         pf = self.theme.get("plot", "")   # 그래프 폰트(Myriad Pro 우선)
-        margin_l, margin_r, margin_t, margin_b = 55, 12, 10, 28
+        # 글자와 여백은 그림 크기에 맞춰 7~11포인트로 정한다
+        fs = max(7, min(11, int(w / self.theme.get("scale", 1.0) / 58)))
+        em = fs * self.winfo_fpixels("1p")          # 글자 높이(픽셀)
+        margin_l, margin_r = int(em * 5.6), int(em * 1.4)
+        # 범례는 곡선을 가리지 않게 그림 위쪽에 가로로 놓는다
+        margin_t = self._draw_legend(c, [(t["label"], self._trace_color(k, t))
+                                         for k, t in enumerate(all_traces) if not t.get("hidden")],
+                                     margin_l, w - margin_r, em, (pf, fs))
+        margin_b = int(em * 3.8)
         plot_w = max(w - margin_l - margin_r, 10)
         plot_h = max(h - margin_t - margin_b, 10)
 
@@ -2982,29 +3076,25 @@ class App(tk.Tk):
         for dec in range(logmin, logmax + 1):
             y = ypix(10 ** dec)
             c.create_line(margin_l - 4, y, margin_l + plot_w, y, fill="#eee")
-            c.create_text(margin_l - 6, y, text=f"1e{dec}", anchor="e", font=(pf, 7))
+            c.create_text(margin_l - 6, y, text=f"1e{dec}", anchor="e", font=(pf, fs))
         for k in range(5):
             v = vmin + (vmax - vmin) * k / 4
             x = xpix(v)
             c.create_line(x, margin_t, x, margin_t + plot_h, fill="#eee")
-            c.create_text(x, margin_t + plot_h + 12, text=f"{v:.2f}", font=(pf, 7))
-        c.create_text(margin_l + plot_w / 2, h - 6, text="Voltage (V)", font=(pf, 8))
+            c.create_text(x, margin_t + plot_h + em, text=f"{v:.2f}", font=(pf, fs))
+        c.create_text(margin_l + plot_w / 2, h - em * 0.9, text="Voltage (V)", font=(pf, fs + 1))
+        c.create_text(em * 0.9, margin_t + plot_h / 2, text="|Current| (A)", angle=90, font=(pf, fs + 1))
 
-        legend_y = margin_t + 4
         for idx, t in enumerate(all_traces):
             if t.get("hidden"):
                 continue   # 색 순서가 바뀌지 않게 숨긴 트레이스도 번호는 센다
-            color = TRACE_COLORS.get(t["label"], FALLBACK_TRACE_COLORS[idx % len(FALLBACK_TRACE_COLORS)])
+            color = self._trace_color(idx, t)
             pts = []
             for v, i, *_ in t["data"]:
                 i_plot = i if i != 0 else 10 ** logmin  # 0은 숨기지 않고 축 바닥에 그림
                 pts.extend([xpix(v), ypix(abs(i_plot))])
             if len(pts) >= 4:
                 c.create_line(*pts, fill=color, width=1.6)
-            c.create_line(w - margin_r - 46, legend_y + 5, w - margin_r - 28, legend_y + 5,
-                         fill=color, width=2)
-            c.create_text(w - margin_r - 24, legend_y + 5, text=t["label"], anchor="w", font=(pf, 7))
-            legend_y += 13
 
         # 8:10 박스를 캔버스 가운데로 이동 (레터박스)
         if off_x or off_y:
@@ -3080,7 +3170,7 @@ class App(tk.Tk):
             self.log(f"    ⚠ 전류 {n}점이 전부 정확히 0입니다 — 측정이 실제로 일어나지 "
                     "않았을 가능성이 큽니다. 확인 순서:\n"
                     "       ① 소자가 실제로 프로브에 물려 있는지\n"
-                    "       ② 탭1 SMU 배정이 실제 배선과 맞는지 (스윕=Anode쪽, Common=Cathode쪽)\n"
+                    "       ② 설정 탭 SMU 구성 SMU 배정이 실제 배선과 맞는지 (스윕=Anode쪽, Common=Cathode쪽)\n"
                     "       ③ 4200 SMU 출력 케이블 / Interlock 상태")
         # 'N'(Normal) 이외의 상태 코드는 컴플라이언스/오버플로 가능성을 뜻한다
         # (정확한 코드 의미는 매뉴얼 상태 문자 표로 재확인할 것).
@@ -3172,66 +3262,37 @@ class App(tk.Tk):
             self.after(500, lambda: messagebox.showwarning("광원 B 설정", msg))
             return Store(LED2400_CONFIG_FILE)
 
-    def _build_tl_box(self):
-        """탭 3의 광원 B(2400) 조작 상자. '실시간 세기 조절'과 같은 칸을 번갈아 쓴다."""
-        parent = self.od_range_btn.master           # '광전류' 묶음 상자
-        box = ttk.LabelFrame(parent, padding=6, text="광원 B (Thorlabs LED, "
-                             "Keithley 2400) · 광원 A는 위에서 고른 BioLED 파장·OD·세기 프리셋")
-        # 세로 공간이 모자라 그래프가 사라지지 않도록 '실시간 세기 조절'과 같은 자리를 쓴다
-        live, top = self.live_scale.master, self.busy_lbl.master
-        box.grid(row=1, column=0, columnspan=8, sticky="ew", pady=(6, 2))
-        self.tl_view = tk.StringVar(value="A")
-
-        def switch():
-            hide, show = (box, live) if self.tl_view.get() == "A" else (live, box)
-            hide.grid_remove()
-            show.grid()
-        self.busy_lbl.grid_configure(columnspan=5)
-        pick = ttk.Frame(top)
-        pick.grid(row=1, column=5, columnspan=4, sticky="e", pady=(4, 0))
-        for text, val in (("광원 A 조절 (BioLED)", "A"), ("광원 B · 듀얼광 (2400)", "B")):
-            ttk.Radiobutton(pick, text=text, value=val, variable=self.tl_view,
-                            command=switch).pack(side="left", padx=6)
-        switch()
+    def _build_tl_box(self, parent):
+        """I-V 탭의 광원 B(2400) 구획."""
         reg = self._register_busy_widget
-
-        r1 = ttk.Frame(box)
-        r1.pack(fill="x")
-        self.tl_btn = reg(ttk.Button(r1, text="2400 연결", width=14, command=self.toggle_tl))
-        self.tl_btn.pack(side="left", padx=(0, 10))
+        box, head = self._section(parent, "Thorlabs LED (2400)", "B")
+        self.tl_state = tk.Label(head, anchor="e", font=("", 9, "bold"))
+        self.tl_state.pack(side="right")
+        row = self._row(box)
         names = list(self.tl_store.data["leds"])
         self.tl_led = tk.StringVar(value=names[0])
-        cb = reg(ttk.Combobox(r1, textvariable=self.tl_led, values=names, width=5, state="readonly"))
-        cb.pack(side="left")
-        cb.bind("<<ComboboxSelected>>", lambda e: self._tl_led_changed())
-        ttk.Label(r1, text="nm   프리셋").pack(side="left", padx=(3, 3))
-        self.tl_combo = reg(ttk.Combobox(r1, width=18, state="readonly"))
-        self.tl_combo.pack(side="left")
+        for n in names:
+            reg(ttk.Radiobutton(row, text=f"{n} nm", value=n, variable=self.tl_led,
+                                command=self._tl_led_changed)).pack(side="left", padx=(0, 8))
+        reg(self._menu_button(row, "편집", (
+            ("현재 전류를 새 프리셋으로...", self.tl_add_preset),
+            ("고른 프리셋 삭제", self.tl_del_preset)))).pack(side="right", padx=(5, 0))
+        self.tl_combo = reg(ttk.Combobox(row, width=10, state="readonly"))
+        self.tl_combo.pack(side="left", fill="x", expand=True)
         self.tl_combo.bind("<<ComboboxSelected>>", self._tl_preset_picked)
+        row = self._row(box, pady=0)
         self.tl_ma = tk.StringVar(value="1.0")
-        self.tl_spin = reg(ttk.Spinbox(r1, textvariable=self.tl_ma, width=7, from_=0.1, to=100,
+        self.tl_spin = reg(ttk.Spinbox(row, textvariable=self.tl_ma, width=6, from_=0.1, to=100,
                                        increment=0.1, format="%.1f", style="Big.TSpinbox",
                                        command=self._tl_ma_changed))
-        self.tl_spin.pack(side="left", padx=(10, 2))
+        self.tl_spin.pack(side="left")
         self.tl_spin.bind("<Return>", lambda e: self._tl_ma_changed())
-        self.tl_unit = ttk.Label(r1)
-        self.tl_unit.pack(side="left", padx=(0, 8))
-        for text, cmd, w in (("켜기", self.tl_on, 6), ("끄기", self.tl_off_clicked, 6)):
-            reg(ttk.Button(r1, text=text, width=w, command=cmd)).pack(side="left", padx=2)
-        reg(ttk.Button(r1, text="+ 프리셋", command=self.tl_add_preset)).pack(side="left", padx=2)
-        reg(ttk.Button(r1, text="삭제", width=6, command=self.tl_del_preset)).pack(side="left", padx=2)
-
-        r2 = ttk.Frame(box)
-        r2.pack(fill="x", pady=(5, 0))
-        ttk.Label(r2, text="측정:").pack(side="left")
-        for text, steps in (("B만", ["B"]), ("A+B 동시", ["AB"]), ("A → B → A+B", ["A", "B", "AB"])):
-            reg(ttk.Button(r2, text=text, style="Accent.TButton",
-                           command=lambda s=steps: self.start_dual(s))).pack(side="left", padx=3)
-        ttk.Label(r2, text="켠 뒤 대기(s)").pack(side="left", padx=(14, 3))
+        self.tl_unit = ttk.Label(row, style="Muted.TLabel")
+        self.tl_unit.pack(side="left", padx=(5, 0))
+        for text, cmd, px in (("끄기", self.tl_off_clicked, (3, 0)), ("켜기", self.tl_on, 0)):
+            reg(ttk.Button(row, text=text, style="Small.TButton", width=4,
+                           command=cmd)).pack(side="right", padx=px)
         self.tl_settle = tk.StringVar(value=str(self.tl_store.data.get("settle_s", 2.0)))
-        reg(ttk.Entry(r2, textvariable=self.tl_settle, width=5)).pack(side="left")
-        self.tl_state = tk.Label(r2, anchor="w", font=("", 9, "bold"))
-        self.tl_state.pack(side="left", padx=14)
         self._tl_led_changed()
 
     def _tl_limit_ma(self):
@@ -3252,16 +3313,18 @@ class App(tk.Tk):
 
     def _tl_show(self, vi=None):
         if self.tl is None:
-            text, color = "○ 2400 미연결", "#999"
+            text, color = "○ 미연결", "#999"
         elif self.tl.active:
-            text, color = f"● 출력 중  {self.tl.active} nm", UI_OK
+            text, color = f"● {self.tl.active} nm", UI_OK
             if vi:
-                text += f"  {abs(vi[1]) * 1e3:.2f} mA, {abs(vi[0]):.2f} V"
+                text += f"  {abs(vi[1]) * 1e3:.2f} mA  {abs(vi[0]):.2f} V"
         else:
             sim = " (모의)" if self.tl.resource == "SIMULATION" else ""
             text, color = "○ 꺼짐" + sim, "#666"
         self.tl_state.config(text=text, fg=color)
-        self.tl_btn.config(text="2400 연결" if self.tl is None else "2400 연결 해제")
+        if hasattr(self, "tl_btn"):         # 화면을 만드는 중에는 아직 없다
+            self.tl_btn.config(text="○ 2400 연결" if self.tl is None else "● 2400",
+                               style="TButton" if self.tl is None else "On.TButton")
 
     def _tl_try(self, title, fn):
         """실패하면 끄고 알린다. 성공 여부를 돌려준다."""
@@ -3349,7 +3412,7 @@ class App(tk.Tk):
 
     def tl_on(self):
         if self.tl is None:
-            messagebox.showwarning("미연결", "먼저 '2400 연결'을 누르세요.")
+            messagebox.showwarning("미연결", "먼저 오른쪽 위 '2400 연결'을 누르세요.")
             return
         self._tl_try("광원 B 켜기 실패", lambda: self._tl_show(
             self.tl.on(self.tl_led.get(), self._tl_amps(), self._led_ramp_s())))
@@ -3410,7 +3473,7 @@ class App(tk.Tk):
                           "ch": self.led_settings["channels"][wl]["channel"]}
             if "B" in need:
                 if self.tl is None:
-                    raise ValueError("먼저 '2400 연결'을 누르세요.")
+                    raise ValueError("먼저 오른쪽 위 '2400 연결'을 누르세요.")
                 i = self.tl_combo.current()
                 p["B"] = {"led": self.tl_led.get(), "amps": self._tl_amps(),
                           "label": self._tl_presets()[i]["label"] if i >= 0 else ""}
@@ -3505,96 +3568,93 @@ class App(tk.Tk):
                            f"{vi[0]:.4f}"] if b else [""] * 5))
 
     # ======================================================
-    # 탭 4 · I-T 측정 (pd_it.py 타임라인 로직을 DLL 방식으로 이관)
+    # I-T 탭 · I-T 측정 (pd_it.py 타임라인 로직을 DLL 방식으로 이관)
     # ======================================================
     def _build_tab_it(self):
         frame = ttk.Frame(self.nb, padding=10)
-        self.nb.add(frame, text="4. I-T 측정")
+        self.nb.add(frame, text="I-T 측정")
         self._it_tab = frame
+        reg = self._register_busy_widget
         lu = self.presets_cfg.get("last_used_it")
         lu = lu if isinstance(lu, dict) else {}
         itc = (self.it_cfg or {}).get("it", {})
+        left, upper, bottom = self._left_column(frame)
+        wrap = int(355 * self.theme.get("scale", 1.0))
 
-        # ---- 세션 줄 ----
-        top = ttk.Frame(frame)
-        top.pack(fill="x")
-        ttk.Label(top, text="샘플명").pack(side="left")
-        ttk.Entry(top, textvariable=self.sample_name_var, width=20).pack(side="left", padx=4)
-        self._register_busy_widget(ttk.Button(
-            top, text="새 I-T 세션 시작", style="Accent.TButton",
-            command=self.start_it_session)).pack(side="left", padx=6)
-        self.it_session_lbl = ttk.Label(top, text="I-T 세션: (없음, 측정하면 자동으로 만들어짐)")
-        self.it_session_lbl.pack(side="left", padx=10)
-        self.it_abort_btn = ttk.Button(top, text="■ 측정 중단", command=self.abort_measurement)
-        self.it_abort_btn.pack(side="right")
-        self.it_abort_btn.state(["disabled"])
-        self.it_busy_lbl = tk.Label(frame, text="○ 대기", anchor="w",
-                                    font=("", 9, "bold"), fg="#666")
-        self.it_busy_lbl.pack(fill="x", pady=(4, 0))
+        # ---- 세션 ----
+        row = self._row(upper)
+        ttk.Label(row, text="샘플명", style="Muted.TLabel").pack(side="left", padx=(0, 5))
+        reg(ttk.Button(row, text="새 I-T 세션 시작", style="Accent.TButton",
+                       command=self.start_it_session)).pack(side="right")
+        ttk.Entry(row, textvariable=self.sample_name_var, width=8).pack(
+            side="left", fill="x", expand=True, padx=(0, 6))
+        self.it_session_lbl = ttk.Label(upper, text="I-T 세션: (없음, 측정하면 자동으로 만들어짐)",
+                                        style="Muted.TLabel")
+        self.it_session_lbl.pack(anchor="w", pady=(0, 3))
 
-        # ---- 측정 조건 ----
-        box = ttk.LabelFrame(frame, text="I-T 측정 조건", padding=8)
-        box.pack(fill="x", pady=(4, 4))
-        r0 = ttk.Frame(box)
-        r0.pack(fill="x")
+        # ---- 측정 방식 ----
+        box, _ = self._section(upper, "측정 방식")
         self.it_mode_sel = tk.StringVar(
             value=lu.get("mode") if lu.get("mode") in ("dark", "light") else "dark")
-        ttk.Radiobutton(r0, text="다크만 (광원을 켜지 않음)", value="dark",
+        row = self._row(box)
+        ttk.Radiobutton(row, text="다크만", value="dark",
+                        variable=self.it_mode_sel).pack(side="left", padx=(0, 16))
+        ttk.Radiobutton(row, text="광원 켜고 끄기 반복", value="light",
                         variable=self.it_mode_sel).pack(side="left")
-        ttk.Radiobutton(r0, text="광원 켜고 끄기 반복", value="light",
-                        variable=self.it_mode_sel).pack(side="left", padx=(12, 20))
-
-        def field(parent, text, var, width=7):
-            ttk.Label(parent, text=text).pack(side="left")
-            ttk.Entry(parent, textvariable=var, width=width).pack(side="left", padx=(4, 12))
-
-        self.it_bias_var = tk.StringVar(value=str(lu.get("bias", itc.get("bias_V", -1.0))))
-        self.it_interval_var = tk.StringVar(value=str(lu.get("interval", 0.1)))
-        field(r0, "Bias(V)", self.it_bias_var)
-        field(r0, "측정 간격(s)", self.it_interval_var)
-        ttk.Label(r0, text="Range I").pack(side="left")
-        ranges = [IT_RANGE_AUTO] + [RANGE_LABELS[r] for r in FIXED_RANGES_A]
-        self.it_range_var = tk.StringVar(
-            value=lu.get("range") if lu.get("range") in ranges else IT_RANGE_AUTO)
-        ttk.Combobox(r0, textvariable=self.it_range_var, values=ranges, width=18,
-                     state="readonly").pack(side="left", padx=(4, 0))
-        self._register_busy_widget(ttk.Button(
-            r0, text="OD별 설정", command=self.edit_od_ranges)).pack(side="left", padx=(6, 0))
-
-        r1 = ttk.Frame(box)
-        r1.pack(fill="x", pady=(6, 0))
-        self.it_start_btn = ttk.Button(r1, text="", style="Accent.TButton",
-                                       command=self._start_it)
-        self._register_busy_widget(self.it_start_btn).pack(side="right")
         self.it_dark_only_var = tk.StringVar(value=str(lu.get("dark_only_s", 60) if lu.get("v") == 2 else 60))
         self.it_dark_s_var = tk.StringVar(value=str(lu.get("dark_s", itc.get("dark_s", 5.0))))
         self.it_light_s_var = tk.StringVar(value=str(lu.get("light_s", itc.get("light_s", 5.0))))
 
         # 다크 모드: 측정 시간만. 파장·OD·세기 항목은 아예 보이지 않는다.
-        dark_row = ttk.Frame(r1)
-        field(dark_row, "다크 측정 시간(s)", self.it_dark_only_var, 8)
-        ttk.Label(dark_row, foreground="gray",
-                  text="측정 전에 모든 광원을 끄고, 끝날 때까지 켜지 않습니다."
-                  ).pack(side="left")
+        dark_box = ttk.Frame(box)
+        self._entry(self._row(dark_box), "측정 시간", self.it_dark_only_var, 8, "초")
+        ttk.Label(dark_box, style="Muted.TLabel", wraplength=wrap, justify="left",
+                  text="측정 전에 모든 광원을 끄고, 끝날 때까지 켜지 않습니다.").pack(anchor="w")
 
-        light_row = ttk.Frame(r1)
-        ttk.Label(light_row, text="파장").pack(side="left")
+        light_box = ttk.Frame(box)
+        row = self._row(light_box)
+        ttk.Label(row, text="A", style="Accent.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(row, text="BioLED").pack(side="left", padx=(0, 8))
         self.it_wl_var = tk.StringVar(value=WL_DISPLAY[WAVELENGTHS[0]])
-        wl_cb = ttk.Combobox(light_row, textvariable=self.it_wl_var,
-                             values=[WL_DISPLAY[wl] for wl in WAVELENGTHS],
-                             width=10, state="readonly")
-        wl_cb.pack(side="left", padx=(4, 12))
-        ttk.Label(light_row, text="OD(ND필터)").pack(side="left")
+        ttk.Combobox(row, textvariable=self.it_wl_var, values=[WL_DISPLAY[wl] for wl in WAVELENGTHS],
+                     width=10, state="readonly").pack(side="left", padx=(0, 6))
         self.it_od_var = tk.StringVar(value=DEFAULT_OD)
-        od_cb = ttk.Combobox(light_row, textvariable=self.it_od_var, width=7, state="readonly",
+        od_cb = ttk.Combobox(row, textvariable=self.it_od_var, width=7, state="readonly",
                              values=self._od_list())
-        od_cb.pack(side="left", padx=(4, 12))
-        # 탭 3에서 새 OD를 등록한 뒤에도 목록이 최신이도록, 펼칠 때마다 다시 읽는다
+        od_cb.pack(side="left")
+        # I-V 탭에서 새 OD를 등록한 뒤에도 목록이 최신이도록, 펼칠 때마다 다시 읽는다
         od_cb.config(postcommand=lambda: od_cb.config(values=self._od_list()))
-        field(light_row, "꺼짐(s)", self.it_dark_s_var, 6)
-        field(light_row, "켜짐(s)", self.it_light_s_var, 6)
-        field(light_row, "서서히 켜기(s)", self.led_ramp_var, 5)
-        self.it_presets_lbl = ttk.Label(box, text="", foreground="#555")
+        row = self._row(light_box)
+        self._entry(row, "꺼짐", self.it_dark_s_var, 5, "초")
+        self._entry(row, "켜짐", self.it_light_s_var, 5, "초")
+        self._entry(row, "서서히 켜기", self.led_ramp_var, 4, "초")
+        self.it_presets_lbl = ttk.Label(light_box, text="", foreground="#555",
+                                        wraplength=wrap, justify="left")
+        self.it_presets_lbl.pack(anchor="w")
+
+        # ---- 조건 ----
+        box, _ = self._section(upper, "조건")
+        self.it_bias_var = tk.StringVar(value=str(lu.get("bias", itc.get("bias_V", -1.0))))
+        self.it_interval_var = tk.StringVar(value=str(lu.get("interval", 0.1)))
+        row = self._row(box)
+        self._entry(row, "Bias", self.it_bias_var, 7, "V")
+        self._entry(row, "측정 간격", self.it_interval_var, 7, "초")
+        row = self._row(box)
+        ttk.Label(row, text="Range I", style="Muted.TLabel").pack(side="left")
+        ranges = [IT_RANGE_AUTO] + [RANGE_LABELS[r] for r in FIXED_RANGES_A]
+        self.it_range_var = tk.StringVar(
+            value=lu.get("range") if lu.get("range") in ranges else IT_RANGE_AUTO)
+        ttk.Combobox(row, textvariable=self.it_range_var, values=ranges, width=18,
+                     state="readonly").pack(side="left", padx=(5, 6))
+        reg(ttk.Button(row, text="OD별 설정...", style="Small.TButton", width=10,
+                       command=self.edit_od_ranges)).pack(side="left")
+
+        # ---- 시작 ----
+        box, _ = self._section(bottom)
+        self.it_start_btn = ttk.Button(box, text="", style="Accent.TButton", command=self._start_it)
+        reg(self.it_start_btn).pack(fill="x", pady=(0, 3))
+        self.it_busy_lbl, self.it_abort_btn = self._status_row(box)
+        self._pack_left(left, upper, bottom)
 
         def refresh_presets(*_):
             wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
@@ -3605,19 +3665,14 @@ class App(tk.Tk):
                        f"  →  꺼짐 {len(ps) + 1}번, 켜짐 {len(ps)}번")
             else:
                 txt = (f"⚠ {PRETTY_LABEL[wl]} · {od}에 등록된 세기 프리셋이 없습니다. "
-                       "탭 3에서 먼저 등록하세요.")
+                       "I-V 탭에서 먼저 등록하세요.")
             self.it_presets_lbl.config(text=txt)
 
         def on_mode(*_):
             dark = self.it_mode_sel.get() == "dark"
-            light_row.pack_forget()
-            dark_row.pack_forget()
-            self.it_presets_lbl.pack_forget()
-            if dark:
-                dark_row.pack(side="left")
-            else:
-                light_row.pack(side="left")
-                self.it_presets_lbl.pack(anchor="w", pady=(4, 0))
+            light_box.pack_forget()
+            dark_box.pack_forget()
+            (dark_box if dark else light_box).pack(fill="x", pady=(2, 0))
             self.it_start_btn.config(text="다크 I-T 측정 시작" if dark else "광원 I-T 측정 시작")
 
         self.it_mode_sel.trace_add("write", on_mode)
@@ -3630,63 +3685,45 @@ class App(tk.Tk):
         self.it_mode_sel.trace_add("write", self._apply_it_od_range)
         self.it_od_var.trace_add("write", self._apply_it_od_range)
 
-        # ---- 내보내기 (그래프보다 먼저 bottom에 배치해야 잘리지 않는다) ----
-        bar = ttk.Frame(frame)
-        bar.pack(fill="x", side="bottom", pady=(4, 0))
-        self._register_busy_widget(ttk.Button(
-            bar, text="I-T 엑셀 내보내기", style="Accent.TButton",
-            command=self.export_it_excel)).pack(side="left")
-        ttk.Label(bar, text="I-T 저장 폴더:").pack(side="left", padx=(12, 0))
-        # 탭 3과 별개로 station_config.json에 남는다. CSV와 엑셀 모두 여기에 저장한다.
-        self.it_dir_var = tk.StringVar(
-            value=self.station_cfg.get("it_export_dir") or os.path.abspath(
-                (self.it_cfg or {}).get("output_dir", IT_OUTPUT_DIR)))
-        self._register_busy_widget(ttk.Button(
-            bar, text="폴더 열기", command=self.open_it_dir)).pack(side="right", padx=2)
-        self._register_busy_widget(ttk.Button(
-            bar, text="폴더 선택...", command=self.choose_it_dir)).pack(side="right", padx=2)
-        ttk.Entry(bar, textvariable=self.it_dir_var, state="readonly").pack(
-            side="left", fill="x", expand=True, padx=4)
-
-        # ---- 목록 | 그래프 | 로그 ----
+        # ---- 그래프 | 목록·내보내기 ----
         mid = ttk.PanedWindow(frame, orient="horizontal")
-        mid.pack(fill="both", expand=True, pady=(4, 0))
-        lf = ttk.LabelFrame(mid, text="I-T 측정 목록", padding=6)
-        btns = ttk.Frame(lf)
-        btns.pack(side="bottom", fill="x", pady=(4, 0))
-        ttk.Button(btns, text="보기/숨기기", command=self._it_toggle_selected).pack(side="left")
-        self._register_busy_widget(ttk.Button(
-            btns, text="삭제", command=self._it_delete_selected)).pack(side="left", padx=4)
-        self.it_tree = self._make_check_list(
-            lf, 5, lambda: self.it_session.traces if self.it_session else [],
-            self._refresh_it_list)
-        self.it_tree.pack(fill="both", expand=True)
-
-        pf = ttk.LabelFrame(mid, text="I-T 그래프", padding=4)
+        mid.pack(side="left", fill="both", expand=True)
+        pf = ttk.Frame(mid)
         opts = ttk.Frame(pf)
-        opts.pack(fill="x")
+        opts.pack(fill="x", pady=(0, 4))
+        self.it_live_var = tk.BooleanVar(value=bool(lu.get("live", True)))
+        ttk.Checkbutton(opts, text="측정 중 실시간 표시", variable=self.it_live_var).pack(side="right")
         self.it_log_scale = tk.BooleanVar(value=bool(lu.get("log_scale", False)))
         ttk.Checkbutton(opts, text="|I| 로그 스케일", variable=self.it_log_scale,
-                        command=self._redraw_it_plot).pack(side="left")
-        self.it_live_var = tk.BooleanVar(value=bool(lu.get("live", True)))
-        ttk.Checkbutton(opts, text="측정 중 실시간 표시", variable=self.it_live_var
-                        ).pack(side="left", padx=12)
+                        command=self._redraw_it_plot).pack(side="right", padx=14)
         sc = self.theme.get("scale", 1.0)
-        self.it_canvas = tk.Canvas(pf, width=int(440 * sc), height=int(260 * sc),
+        self._log_hosts[frame] = pf
+        self.it_canvas = tk.Canvas(pf, width=int(560 * sc), height=int(400 * sc),
                                    background="white", highlightthickness=1,
                                    highlightbackground="#ccc")
         self.it_canvas.pack(fill="both", expand=True)
         self.it_canvas.bind("<Configure>", lambda e: self._redraw_it_plot())
+        side = ttk.Frame(mid, padding=(10, 0, 0, 0))
+        mid.add(pf, weight=1)
+        mid.add(side, weight=0)
 
-        gf = ttk.LabelFrame(mid, text="로그", padding=4)
-        sb = ttk.Scrollbar(gf, orient="vertical")
-        self.it_log_text = tk.Text(gf, width=34, height=5, wrap="word", yscrollcommand=sb.set)
-        sb.config(command=self.it_log_text.yview)
-        sb.pack(side="right", fill="y")
-        self.it_log_text.pack(side="left", fill="both", expand=True)
-        mid.add(lf, weight=1)
-        mid.add(pf, weight=3)
-        mid.add(gf, weight=2)
+        # I-V 탭과 별개로 station_config.json에 남는다. CSV와 엑셀 모두 여기에 저장한다.
+        self.it_dir_var = tk.StringVar(
+            value=self.station_cfg.get("it_export_dir") or os.path.abspath(
+                (self.it_cfg or {}).get("output_dir", IT_OUTPUT_DIR)))
+        self._export_box(side, "I-T 저장 폴더 (CSV·엑셀)", self.it_dir_var, self.choose_it_dir,
+                         self.open_it_dir, self.export_it_excel, readonly=True)
+        ttk.Label(side, text="측정 목록", style="Head.TLabel").pack(anchor="w", pady=(0, 3))
+        btns = ttk.Frame(side)
+        btns.pack(side="bottom", fill="x", pady=(4, 0))
+        ttk.Button(btns, text="보기/숨기기", style="Small.TButton",
+                   command=self._it_toggle_selected).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        reg(ttk.Button(btns, text="삭제", style="Small.TButton",
+                       command=self._it_delete_selected)).pack(side="left", fill="x", expand=True)
+        self.it_tree = self._make_check_list(
+            side, 6, lambda: self.it_session.traces if self.it_session else [],
+            self._refresh_it_list)
+        self.it_tree.pack(fill="both", expand=True)
 
     # ---------- I-T 세션·목록 ----------
     def choose_it_dir(self):
@@ -3734,7 +3771,8 @@ class App(tk.Tk):
 
     def _refresh_it_list(self):
         self._fill_check_list(
-            self.it_tree, self.it_session.traces if self.it_session else [])
+            self.it_tree, self.it_session.traces if self.it_session else [],
+            lambda n, _t: IT_COLORS[n % len(IT_COLORS)])
         self._redraw_it_plot()
 
     def _it_toggle_selected(self):
@@ -3799,7 +3837,11 @@ class App(tk.Tk):
             ticks = [(lo + (hi - lo) * k / 5, f"{lo + (hi - lo) * k / 5:.3g}") for k in range(6)]
 
         font = self.theme.get("plot", "")
-        ml, mr, mt, mb = 72, 14, 12, 38
+        fs = max(8, min(11, int(w / self.theme.get("scale", 1.0) / 62)))
+        em = fs * self.winfo_fpixels("1p")
+        ml, mr, mb = int(em * 7), int(em * 1.4), int(em * 3.8)
+        mt = self._draw_legend(c, [(label, color) for label, color, _ in curves],
+                               ml, w - mr, em, (font, fs))
         pw, ph = max(w - ml - mr, 10), max(h - mt - mb, 10)
 
         def xy(t, y):
@@ -3811,16 +3853,16 @@ class App(tk.Tk):
         for v, text in ticks:
             y = mt + (1 - (v - lo) / (hi - lo)) * ph
             c.create_line(ml, y, ml + pw, y, fill="#eee")
-            c.create_text(ml - 5, y, text=text, anchor="e", font=(font, 8))
+            c.create_text(ml - 5, y, text=text, anchor="e", font=(font, fs))
         for k in range(7):
             x = ml + pw * k / 6
             c.create_line(x, mt, x, mt + ph, fill="#eee")
-            c.create_text(x, mt + ph + 10, text=f"{t0 + (t1 - t0) * k / 6:.4g}", font=(font, 8))
+            c.create_text(x, mt + ph + em, text=f"{t0 + (t1 - t0) * k / 6:.4g}", font=(font, fs))
         c.create_rectangle(ml, mt, ml + pw, mt + ph, outline="#999")
-        c.create_text(ml + pw / 2, h - 9, text="Time (s)", font=(font, 9))
-        c.create_text(9, mt + ph / 2, text="|I| (A)" if log else "Current (A)",
-                      angle=90, font=(font, 9))
-        for n, (label, color, data) in enumerate(curves):
+        c.create_text(ml + pw / 2, h - em * 0.9, text="Time (s)", font=(font, fs + 1))
+        c.create_text(em * 0.9, mt + ph / 2, text="|I| (A)" if log else "Current (A)",
+                      angle=90, font=(font, fs + 1))
+        for _label, color, data in curves:
             pts = []
             # 화면 표시만 솎는다. 저장 데이터는 전체 점을 그대로 유지한다.
             for t, y, *_ in data[::max(1, len(data) // 2000)]:
@@ -3831,8 +3873,6 @@ class App(tk.Tk):
             elif pts:
                 c.create_oval(pts[0] - 2, pts[1] - 2, pts[0] + 2, pts[1] + 2,
                               fill=color, outline=color)
-            c.create_text(ml + pw - 6, mt + 10 + n * 14, text=label, anchor="e",
-                          fill=color, font=(font, 8, "bold"))
 
     # ---------- I-T 측정 ----------
     def _start_it(self):
@@ -3867,7 +3907,7 @@ class App(tk.Tk):
             p["ms"] = self._collect_measure_settings()
             sweep = self._sweep_channel(p["chans"])
             if sweep["mode"] != 1:
-                raise ValueError("I-T 측정은 스윕 채널이 전압원이어야 합니다 (탭 1 확인).")
+                raise ValueError("I-T 측정은 스윕 채널이 전압원이어야 합니다 (설정 탭 SMU 구성 확인).")
             p["ch"] = sweep
             if not dark_only:
                 if self.led is None:
@@ -3882,7 +3922,7 @@ class App(tk.Tk):
                                       key=lambda q: q["percent"])
                 if not p["presets"]:
                     raise ValueError(f"{PRETTY_LABEL[wl]} · {od}에 등록된 세기 프리셋이 없습니다. "
-                                     "탭 3에서 먼저 등록하세요.")
+                                     "I-V 탭에서 먼저 등록하세요.")
         except Exception as e:  # noqa: BLE001
             messagebox.showwarning("I-T 측정", str(e))
             return
@@ -3997,7 +4037,7 @@ class App(tk.Tk):
             self._it_dt[self._it_dt_key(p, range_A)] = dt
         if dt > want * 1.2:
             self.log(f"    ⚠ 설정 간격 {want:g}s는 장비 속도보다 빨라 실제로는 약 {dt:.2f}s 간격으로 "
-                     "잽니다. 총 시간은 설정대로 맞춥니다 (더 촘촘히: 탭 2 적분 시간을 짧게)")
+                     "잽니다. 총 시간은 설정대로 맞춥니다 (더 촘촘히: 설정 탭 적분 시간을 짧게)")
         return max(dt, want)
 
     def _it_auto_range(self, p, led_ch, itc):
@@ -4132,7 +4172,7 @@ class App(tk.Tk):
             self.log(f"    ⚠ {bad}/{len(cur)}점의 상태가 정상(N)이 아닙니다. "
                      "전류가 Range 상한에 걸렸을 수 있습니다")
         if all(v == 0.0 for v, _ in cur):
-            self.log("    ⚠ 전류가 전부 정확히 0입니다. 배선과 탭 1의 채널 배정을 확인하세요")
+            self.log("    ⚠ 전류가 전부 정확히 0입니다. 배선과 설정 탭 SMU 구성의 채널 배정을 확인하세요")
         return [(t[k], cur[k][0], cur[k][1]) for k in range(len(cur))], events, source
 
     def _it_time_axis(self, ch, n, elapsed):

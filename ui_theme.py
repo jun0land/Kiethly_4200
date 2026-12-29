@@ -215,6 +215,7 @@ def apply(root):
 
     try:
         root.configure(background=BG)
+        root.option_add("*Label.background", BG)     # tk.Label만 회색으로 남지 않게
     except Exception:  # noqa: BLE001
         pass
 
@@ -240,6 +241,20 @@ def apply(root):
                        ("active", BORDER)],
            foreground=[("disabled", DISABLED_FG)],
            bordercolor=[("active", ACCENT), ("focus", ACCENT)])
+
+    st.configure("Small.TButton", padding=(8, 4))
+    st.configure("On.TButton", foreground=OK_FG, background=SURFACE, lightcolor=SURFACE,
+                 darkcolor=SURFACE, font=(ui, SIZE_BODY, "bold"))       # 연결된 장비
+    st.configure("Outline.TButton", foreground=ACCENT_HOVER, background=SURFACE,
+                 lightcolor=SURFACE, darkcolor=SURFACE, bordercolor=ACCENT,
+                 relief="solid", borderwidth=1,
+                 font=(ui, SIZE_BODY, "bold"))
+    st.map("Outline.TButton", bordercolor=[("disabled", BORDER)],
+           background=[("disabled", SURFACE_ALT), ("active", ACCENT_TINT)])
+    st.configure("TMenubutton", background=SURFACE_ALT, foreground=TEXT, bordercolor=BORDER,
+                 lightcolor=SURFACE_ALT, darkcolor=SURFACE_ALT, arrowcolor=TEXT_MUTED,
+                 padding=(8, 4), relief="flat")
+    st.map("TMenubutton", background=[("active", BORDER)], foreground=[("disabled", DISABLED_FG)])
 
     # ---------- 강조 버튼(주요 동작) ----------
     st.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
@@ -296,6 +311,7 @@ def apply(root):
     st.map("TNotebook.Tab",
            background=[("selected", ACCENT), ("active", BORDER)],
            foreground=[("selected", "#ffffff"), ("active", TEXT)],
+           padding=[("selected", (14, 7))],      # clam 기본값은 고른 탭이 더 작아진다
            lightcolor=[("selected", ACCENT)], darkcolor=[("selected", ACCENT)],
            font=[("selected", (ui, SIZE_BODY, "bold"))])
 
@@ -316,6 +332,7 @@ def apply(root):
     # ---------- 텍스트 스타일 ----------
     st.configure("H1.TLabel", font=(ui, SIZE_H1, "bold"), foreground=TEXT, background=BG)
     st.configure("H2.TLabel", font=(ui, SIZE_H2, "bold"), foreground=TEXT, background=BG)
+    st.configure("Head.TLabel", font=(ui, SIZE_BODY, "bold"), foreground=TEXT, background=BG)
     st.configure("Muted.TLabel", font=(ui, SIZE_SMALL), foreground=TEXT_MUTED, background=BG)
     st.configure("Faint.TLabel", font=(ui, SIZE_SMALL), foreground=TEXT_FAINT, background=BG)
     st.configure("Accent.TLabel", font=(ui, SIZE_BODY, "bold"), foreground=ACCENT, background=BG)
