@@ -14,6 +14,7 @@ pandas/numpy 미사용(32비트 휠 부재 위험). GUI는 표준 tkinter만 사
 
 from __future__ import annotations
 
+import csv
 import ctypes
 import json
 import math
@@ -26,6 +27,8 @@ import time
 import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from led2400 import ABS_MAX_A, LED2400, Store   # 광원 B (pyvisa는 연결할 때만 불러온다)
 
 # ==========================================================
 # 상수
@@ -43,6 +46,7 @@ STATION_PRESETS_FILE = "station_presets.json"
 BIOLED_SETTINGS_FILE = "bioled_settings.json"   # bioled_controller.py 와 공유
 BIOLED_PRESETS_FILE = "bioled_presets.json"     # bioled_controller.py 와 공유
 IT_CONFIG_FILE = "it_config.json"               # pd_it.py 와 공유
+LED2400_CONFIG_FILE = "led2400_config.json"     # 광원 B 설정·프리셋 (노트북별)
 SESSIONS_DIR = "sessions"
 IT_OUTPUT_DIR = "it_data"
 
@@ -87,6 +91,14 @@ TRACE_COLORS = {
 }
 FALLBACK_TRACE_COLORS = ["#000000", "#FF0000", "#0000FF", "#00A000", "#FF00FF",
                          "#FF8000", "#008080", "#8000FF", "#808000", "#4169E1"]
+
+# 듀얼광(광원 A = BioLED + 광원 B = 2400 LED) 트레이스의 라벨·코드·색 (HANDOFF 0-26)
+DUAL_SYMBOL = "x"       # 듀얼광 트레이스의 브래킷 코드 (분석 앱에는 아직 없는 기호)
+for _wl in WAVELENGTHS:
+    for _b, _color in (("625", "#FF8C00"), ("530", "#00868B")):
+        _label = f"{_wl[:-2]}+{_b} nm"
+        LABEL_TO_SYMBOL[_label] = DUAL_SYMBOL
+        TRACE_COLORS[_label] = _color
 
 # 콤보박스 표시 문자열은 한 곳에서만 정의한다 — 예전에 목록과 복원용 라벨을
 # 따로 하드코딩해두는 바람에, 표기를 바꾸면 프리셋 불러오기가 조용히 깨졌다.
@@ -1170,6 +1182,17 @@ HELP_TEXT = """\
     문제/해결/실패 기록이 전부 있다. 특히 "3. 실패한 접근" 절에 적힌 방법은
     이미 안 되는 게 확인된 것들이니 다시 시도하지 말 것.
   - cli_tools\\kxci_dll_test.py 로 DLL 연결 자체만 따로 점검할 수 있다.
+
+
+6. 광원 B (2400) / 듀얼광
+─────────────────────────
+  - 탭 3 오른쪽 위에서 '광원 B · 듀얼광'을 고르면 아래 칸이 바뀐다.
+    거기서 2400을 연결하고 LED와 전류(mA)를 정한다.
+    파워미터를 보며 맞춘 뒤 '+ 프리셋'으로 이름을 붙여 저장한다.
+  - B만: 광원 B만 켜고 측정.  A+B: 위에서 고른 BioLED와 동시에 켜고 측정.
+  - A → B → A+B: 같은 조건으로 세 번 이어서 측정. Dark는 따로 잰다.
+  - 측정별 광원 조건은 세션 폴더의 light_log.csv에 남는다.
+  - 프로그램이 멈추거나 GPIB가 빠지면 2400 앞면 OUTPUT 버튼으로 끈다.
 """
 
 
@@ -1179,7 +1202,7 @@ HELP_TEXT = """\
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("PD 측정 스테이션 — Keithley 4200 + BioLED")
+        self.title("PD 측정 스테이션 — Keithley 4200 + BioLED + 2400 LED")
         # 크기는 테마 적용 후 화면 배율에 맞춰 정한다(_apply_scaled_geometry)
         self.geometry("1280x900")
         # 탭3의 파장/OD/프리셋/버튼 한 줄, 탭1의 8열 SMU 표 등이 이보다 좁으면
@@ -1195,6 +1218,7 @@ class App(tk.Tk):
 
         self.smu = None          # Keithley4200
         self.led = None          # BioLED
+        self.tl = None           # LED2400 (광원 B)
         self.session = None      # Session
         self.it_session = None   # ITSession (탭 4)
         self._it_live = None     # I-T 측정 중 실시간으로 그릴 점
@@ -1209,6 +1233,7 @@ class App(tk.Tk):
         self.dry_run = tk.BooleanVar(value=self.station_cfg.get("dry_run", True))
         self.dry_run.trace_add("write", lambda *_: self._on_dry_run_change())
         self.q = queue.Queue()   # 워커 스레드 -> UI 로그
+        self.tl_store = self._load_tl_store()
         self.busy = False
         # 실시간 광원 세기 조절 상태 (슬라이더 드래그는 이벤트가 초당 수십 번
         # 발생하므로 debounce 후 마지막 값만 장치로 보낸다)
@@ -1349,6 +1374,12 @@ class App(tk.Tk):
         if self.busy:
             messagebox.showwarning("측정 중", "이전 측정이 아직 끝나지 않았습니다.")
             return
+        # 어떤 측정이든 시작 전에 수동으로 켜 둔 광원 B를 끈다 (Dark 오염 방지)
+        if self.tl and self.tl.active:
+            if not self._tl_try("광원 B 끄기 실패 — 측정을 시작하지 않았습니다", self.tl.off):
+                return
+            self._tl_show()
+            self.log("[2400] 측정 시작 전 광원 B를 껐습니다")
         self._save_last_used()   # 측정을 시작한 설정값을 다음 실행 때 복원하도록 저장
         self.busy = True
         self._busy_what = what
@@ -1543,8 +1574,12 @@ class App(tk.Tk):
         self._refresh_conn_ui()
 
     def disconnect_all(self):
-        self.disconnect_led()      # 광원부터 (소자 보호)
-        self.disconnect_smu()
+        try:
+            if self.tl is not None:
+                self.disconnect_tl()
+        finally:
+            self.disconnect_led()      # 광원부터 (소자 보호)
+            self.disconnect_smu()
 
     def _refresh_conn_ui(self):
         """연결 상태에 맞게 버튼 글자와 상태 표시를 갱신한다."""
@@ -2208,6 +2243,8 @@ class App(tk.Tk):
         run_scroll.pack(side="right", fill="y")
         self.run_log_text.pack(side="left", fill="both", expand=True)
         mid.add(log_frame, weight=2)
+
+        self._build_tl_box()
 
     def _wl_key(self):
         """콤보박스에는 '8: 940 nm'처럼 브래킷 코드 번호를 붙여 보여주지만,
@@ -3117,6 +3154,356 @@ class App(tk.Tk):
         self.log(f"[측정] {label} 완료: {len(data)}점 -> {rec['csv_path']}")
         self.after(0, self._refresh_trace_list)
 
+    # ---------- 광원 B (Keithley 2400 + Thorlabs LED) · 듀얼광 ----------
+    def _load_tl_store(self):
+        """광원 B 설정을 읽는다. 파일이 깨져 있어도 I-V 측정은 할 수 있어야 하므로
+        옆으로 치워 두고 기본값으로 시작한다."""
+        try:
+            store = Store(LED2400_CONFIG_FILE)
+            store.data["leds"], store.data["presets"], store.data["calibration"]
+            return store
+        except Exception as e:  # noqa: BLE001
+            bad = LED2400_CONFIG_FILE + ".broken"
+            os.replace(LED2400_CONFIG_FILE, bad)
+            msg = (f"{LED2400_CONFIG_FILE}을 읽지 못해 기본 설정으로 시작합니다.\n"
+                   f"원래 파일은 {bad}에 남겨 두었습니다.\n\n"
+                   "LED 배선(극성)을 바꾼 적이 있다면, 2400을 켜기 전에 설정을 되돌리세요.")
+            self.log(f"⚠ 광원 B 설정 오류: {e}")
+            self.after(500, lambda: messagebox.showwarning("광원 B 설정", msg))
+            return Store(LED2400_CONFIG_FILE)
+
+    def _build_tl_box(self):
+        """탭 3의 광원 B(2400) 조작 상자. '실시간 세기 조절'과 같은 칸을 번갈아 쓴다."""
+        parent = self.od_range_btn.master           # '광전류' 묶음 상자
+        box = ttk.LabelFrame(parent, padding=6, text="광원 B (Thorlabs LED, "
+                             "Keithley 2400) · 광원 A는 위에서 고른 BioLED 파장·OD·세기 프리셋")
+        # 세로 공간이 모자라 그래프가 사라지지 않도록 '실시간 세기 조절'과 같은 자리를 쓴다
+        live, top = self.live_scale.master, self.busy_lbl.master
+        box.grid(row=1, column=0, columnspan=8, sticky="ew", pady=(6, 2))
+        self.tl_view = tk.StringVar(value="A")
+
+        def switch():
+            hide, show = (box, live) if self.tl_view.get() == "A" else (live, box)
+            hide.grid_remove()
+            show.grid()
+        self.busy_lbl.grid_configure(columnspan=5)
+        pick = ttk.Frame(top)
+        pick.grid(row=1, column=5, columnspan=4, sticky="e", pady=(4, 0))
+        for text, val in (("광원 A 조절 (BioLED)", "A"), ("광원 B · 듀얼광 (2400)", "B")):
+            ttk.Radiobutton(pick, text=text, value=val, variable=self.tl_view,
+                            command=switch).pack(side="left", padx=6)
+        switch()
+        reg = self._register_busy_widget
+
+        r1 = ttk.Frame(box)
+        r1.pack(fill="x")
+        self.tl_btn = reg(ttk.Button(r1, text="2400 연결", width=14, command=self.toggle_tl))
+        self.tl_btn.pack(side="left", padx=(0, 10))
+        names = list(self.tl_store.data["leds"])
+        self.tl_led = tk.StringVar(value=names[0])
+        cb = reg(ttk.Combobox(r1, textvariable=self.tl_led, values=names, width=5, state="readonly"))
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda e: self._tl_led_changed())
+        ttk.Label(r1, text="nm   프리셋").pack(side="left", padx=(3, 3))
+        self.tl_combo = reg(ttk.Combobox(r1, width=18, state="readonly"))
+        self.tl_combo.pack(side="left")
+        self.tl_combo.bind("<<ComboboxSelected>>", self._tl_preset_picked)
+        self.tl_ma = tk.StringVar(value="1.0")
+        self.tl_spin = reg(ttk.Spinbox(r1, textvariable=self.tl_ma, width=7, from_=0.1, to=100,
+                                       increment=0.1, format="%.1f", style="Big.TSpinbox",
+                                       command=self._tl_ma_changed))
+        self.tl_spin.pack(side="left", padx=(10, 2))
+        self.tl_spin.bind("<Return>", lambda e: self._tl_ma_changed())
+        self.tl_unit = ttk.Label(r1)
+        self.tl_unit.pack(side="left", padx=(0, 8))
+        for text, cmd, w in (("켜기", self.tl_on, 6), ("끄기", self.tl_off_clicked, 6)):
+            reg(ttk.Button(r1, text=text, width=w, command=cmd)).pack(side="left", padx=2)
+        reg(ttk.Button(r1, text="+ 프리셋", command=self.tl_add_preset)).pack(side="left", padx=2)
+        reg(ttk.Button(r1, text="삭제", width=6, command=self.tl_del_preset)).pack(side="left", padx=2)
+
+        r2 = ttk.Frame(box)
+        r2.pack(fill="x", pady=(5, 0))
+        ttk.Label(r2, text="측정:").pack(side="left")
+        for text, steps in (("B만", ["B"]), ("A+B 동시", ["AB"]), ("A → B → A+B", ["A", "B", "AB"])):
+            reg(ttk.Button(r2, text=text, style="Accent.TButton",
+                           command=lambda s=steps: self.start_dual(s))).pack(side="left", padx=3)
+        ttk.Label(r2, text="켠 뒤 대기(s)").pack(side="left", padx=(14, 3))
+        self.tl_settle = tk.StringVar(value=str(self.tl_store.data.get("settle_s", 2.0)))
+        reg(ttk.Entry(r2, textvariable=self.tl_settle, width=5)).pack(side="left")
+        self.tl_state = tk.Label(r2, anchor="w", font=("", 9, "bold"))
+        self.tl_state.pack(side="left", padx=14)
+        self._tl_led_changed()
+
+    def _tl_limit_ma(self):
+        return min(self.tl_store.led(self.tl_led.get())["max_a"], ABS_MAX_A) * 1e3
+
+    def _tl_presets(self):
+        return self.tl_store.data.setdefault("station_presets", {}).setdefault(self.tl_led.get(), [])
+
+    def _tl_amps(self):
+        try:
+            ma = float(self.tl_ma.get())
+        except ValueError:
+            raise ValueError("광원 B의 전류(mA)를 숫자로 입력하세요.") from None
+        if not 0 < ma <= self._tl_limit_ma() + 1e-9:
+            raise ValueError(f"{self.tl_led.get()} nm는 0 초과 {self._tl_limit_ma():g} mA "
+                             "이하만 가능합니다.")
+        return ma / 1e3
+
+    def _tl_show(self, vi=None):
+        if self.tl is None:
+            text, color = "○ 2400 미연결", "#999"
+        elif self.tl.active:
+            text, color = f"● 출력 중  {self.tl.active} nm", UI_OK
+            if vi:
+                text += f"  {abs(vi[1]) * 1e3:.2f} mA, {abs(vi[0]):.2f} V"
+        else:
+            sim = " (모의)" if self.tl.resource == "SIMULATION" else ""
+            text, color = "○ 꺼짐" + sim, "#666"
+        self.tl_state.config(text=text, fg=color)
+        self.tl_btn.config(text="2400 연결" if self.tl is None else "2400 연결 해제")
+
+    def _tl_try(self, title, fn):
+        """실패하면 끄고 알린다. 성공 여부를 돌려준다."""
+        try:
+            fn()
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.log(f"✘ {title}: {e}")
+            extra = "" if self._tl_force_off() else (
+                "\n\n⚠ 출력을 끄지 못했습니다. 2400 앞면의 OUTPUT 버튼으로 끄세요.")
+            self._tl_show()
+            messagebox.showerror(title, f"{e}{extra}")
+            return False
+
+    def _tl_force_off(self):
+        try:
+            if self.tl:
+                self.tl.off()
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.log(f"⚠ 광원 B를 끄지 못했습니다. 2400 앞면 OUTPUT 버튼으로 끄세요: {e}")
+            return False
+
+    # 연결 / 수동 조절
+    def toggle_tl(self):
+        if self.tl is not None:
+            self.disconnect_tl()
+            return
+
+        def go():
+            self.log("[2400] 연결 중…")
+            self.tl = LED2400(self.tl_store, simulate=self.dry_run.get())
+            self.log(f"[2400] 연결됨: {self.tl.resource} / {self.tl.idn}")
+            self._tl_show()
+        self._tl_try("2400 연결 실패", go)
+
+    def disconnect_tl(self):
+        if self.tl is not None:
+            try:
+                self.tl.close()
+                self.log("[2400] 출력 끄고 연결 해제됨")
+            except Exception as e:  # noqa: BLE001
+                self.log(f"⚠ 2400 해제 중 오류. 앞면 OUTPUT이 꺼졌는지 확인하세요: {e}")
+            self.tl = None
+        self._tl_show()
+
+    def _tl_led_changed(self):
+        if self.tl and self.tl.active:
+            self._tl_try("광원 B 끄기 실패", self.tl.off)
+        lim = self._tl_limit_ma()
+        self.tl_spin.config(to=lim)
+        self.tl_unit.config(text=f"mA (최대 {lim:g})")
+        self._tl_fill()
+        presets = self._tl_presets()
+        if presets:
+            self.tl_combo.current(0)
+            self.tl_ma.set(f"{presets[0]['mA']:g}")
+        else:
+            try:
+                self._tl_amps()
+            except ValueError:
+                self.tl_ma.set("1.0")
+        self._tl_show()
+
+    def _tl_fill(self):
+        vals = [f"{p['label']} ({p['mA']:g} mA)" for p in self._tl_presets()]
+        self.tl_combo.config(values=vals)
+        self.tl_combo.set("" if vals else "(프리셋 없음)")
+
+    def _tl_preset_picked(self, _e=None):
+        i = self.tl_combo.current()
+        if 0 <= i < len(self._tl_presets()):
+            self.tl_ma.set(f"{self._tl_presets()[i]['mA']:g}")
+            self._tl_apply()
+
+    def _tl_ma_changed(self):
+        self.tl_combo.set("")       # 직접 바꾼 값은 프리셋이 아니다
+        self._tl_apply()
+
+    def _tl_apply(self):
+        """켜져 있을 때만 새 전류를 바로 반영한다."""
+        if self.tl and self.tl.active:
+            self._tl_try("광원 B 세기 적용 실패", lambda: self._tl_show(
+                self.tl.on(self.tl_led.get(), self._tl_amps())))
+
+    def tl_on(self):
+        if self.tl is None:
+            messagebox.showwarning("미연결", "먼저 '2400 연결'을 누르세요.")
+            return
+        self._tl_try("광원 B 켜기 실패", lambda: self._tl_show(
+            self.tl.on(self.tl_led.get(), self._tl_amps(), self._led_ramp_s())))
+
+    def tl_off_clicked(self):
+        if self.tl:
+            self._tl_try("광원 B 끄기 실패", self.tl.off)
+        self._tl_show()
+
+    def tl_add_preset(self):
+        try:
+            ma = round(self._tl_amps() * 1e3, 4)
+        except ValueError as e:
+            messagebox.showwarning("프리셋", str(e))
+            return
+        label = self._ask_focused("프리셋 추가", f"{self.tl_led.get()} nm · 현재 {ma:g} mA\n\n"
+                                  "이 세기의 이름을 입력하세요 (예: 500 uW):")
+        if not label:
+            return
+        self._tl_presets().append({"label": label, "mA": ma})
+        self.tl_store.save()
+        self._tl_fill()
+        self.tl_combo.current(len(self._tl_presets()) - 1)
+        self.log(f"[2400] 프리셋 추가: {self.tl_led.get()} nm · {label} ({ma:g} mA)")
+
+    def tl_del_preset(self):
+        i = self.tl_combo.current()
+        if not 0 <= i < len(self._tl_presets()):
+            messagebox.showinfo("선택 없음", "삭제할 프리셋을 먼저 고르세요.")
+            return
+        p = self._tl_presets()[i]
+        if messagebox.askyesno("삭제", f"'{p['label']} ({p['mA']:g} mA)' 프리셋을 삭제할까요?"):
+            self._tl_presets().pop(i)
+            self.tl_store.save()
+            self._tl_fill()
+
+    # 측정
+    def start_dual(self, steps):
+        """입력값을 화면 스레드에서 모두 읽고 검사한 뒤 측정을 시작한다."""
+        if self.busy:
+            return
+        try:
+            self._require_ready()
+            need = "".join(steps)
+            p = {"settle": float(self.tl_settle.get()), "ramp": self._led_ramp_s()}
+            if not 0 <= p["settle"] <= 600:
+                raise ValueError("대기 시간은 0~600초로 입력하세요.")
+            if "A" in need:
+                if self.led is None:
+                    raise ValueError("먼저 BioLED를 연결하세요.")
+                wl, od = self._wl_key(), self.od_var.get().strip() or DEFAULT_OD
+                presets = self.led_presets.get(wl, {}).get(od, [])
+                i = self.pct_combo.current()
+                if not 0 <= i < len(presets):
+                    raise ValueError(f"{PRETTY_LABEL[wl]} · {od}의 세기 프리셋을 고르세요.")
+                p["A"] = {"wl": wl, "od": od, "label": presets[i]["label"],
+                          "pct": presets[i]["percent"],
+                          "ch": self.led_settings["channels"][wl]["channel"]}
+            if "B" in need:
+                if self.tl is None:
+                    raise ValueError("먼저 '2400 연결'을 누르세요.")
+                i = self.tl_combo.current()
+                p["B"] = {"led": self.tl_led.get(), "amps": self._tl_amps(),
+                          "label": self._tl_presets()[i]["label"] if i >= 0 else ""}
+            chans, ms = self._collect_smu_channels(), self._collect_measure_settings()
+            p.update(chans=chans, sweep=self._sweep_channel(chans), ms=ms)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showwarning("듀얼광 측정", str(e))
+            return
+        self.tl_store.data["settle_s"] = p["settle"]
+        self.tl_store.save()
+        self._run_worker(self._measure_steps, steps, p, what="광원 " + " → ".join(
+            "A+B" if s == "AB" else s for s in steps))
+
+    def _measure_steps(self, steps, p):
+        for s in steps:
+            if self._abort_evt.is_set():    # 중단했거나 광원을 못 끈 경우 다시 켜지 않는다
+                raise MeasurementAborted()
+            self._measure_lit(p, "A" in s, "B" in s)
+
+    def _wait(self, seconds):
+        end = time.time() + seconds
+        while True:
+            if self._abort_evt.is_set():
+                raise MeasurementAborted()
+            left = end - time.time()
+            if left <= 0:
+                return
+            time.sleep(min(0.05, left))
+
+    def _measure_lit(self, p, use_a, use_b):
+        a, b = p.get("A") if use_a else None, p.get("B") if use_b else None
+        stop = self._abort_evt.is_set
+        if a and b:
+            label = f"{a['wl'][:-2]}+{b['led']} nm"
+        else:
+            label = PRETTY_LABEL[a["wl"]] if a else f"{b['led']} nm"
+        d, range_A, vi = p["ms"]["photo"], p["ms"]["range_A"], None
+        try:
+            if self.led is not None:
+                self._it_all_leds_off()     # 실시간 조절로 켜 둔 BioLED 정리
+            if a:
+                self.led.turn_on(a["ch"], a["pct"], p["ramp"], stop)
+                self.log(f"[광원 A] {a['wl']} · {a['od']} · {a['label']} ({a['pct']}%) 켬")
+            if b:
+                vi = self.tl.on(b["led"], b["amps"], p["ramp"], stop)
+                if vi:
+                    self.log(f"[광원 B] {b['led']} nm {abs(vi[1]) * 1e3:.3f} mA, {abs(vi[0]):.3f} V 켬")
+            self._wait(p["settle"])
+            self.log(f"[측정] {label} {d['start']}V→{d['stop']}V ...")
+            data = self._do_sweep(p["sweep"], p["chans"], p["ms"], d["start"], d["stop"],
+                                  d["step"], d["compliance"], range_A)
+            if b:                           # 스윕 동안 광원 B가 유지됐는지 확인
+                v, i, trip = self.tl.read()
+                if trip or not self.tl.matches(i, b["amps"]):
+                    raise RuntimeError(f"측정 중 광원 B 전류가 달라졌습니다 ({i * 1e3:.3f} mA). "
+                                       "이 측정은 저장하지 않았습니다.")
+        finally:
+            self._lights_off(a, b)
+        rec = self.session.add_trace(label, range_A, data)
+        self._log_light(rec, label, a, b, vi)
+        self.log(f"[측정] {label} 완료: {len(data)}점 -> {rec['csv_path']}")
+        self.after(0, self._refresh_trace_list)
+
+    def _lights_off(self, a, b):
+        """한쪽이 실패해도 다른 쪽은 반드시 끈다."""
+        failed = []
+        if b and not self._tl_force_off():
+            failed.append("광원 B (2400 앞면 OUTPUT 버튼)")
+        if a:
+            try:
+                self.led.off(a["ch"])
+            except Exception as e:  # noqa: BLE001
+                self.log(f"⚠ BioLED 끄기 실패: {e}")
+                failed.append("BioLED (본체 전원)")
+        self.after(0, self._tl_show)
+        if failed:
+            self._abort_evt.set()           # 남은 단계는 진행하지 않는다
+            self.after(0, lambda: messagebox.showerror(
+                "광원을 끄지 못했습니다", "직접 꺼 주세요:\n\n" + "\n".join(failed)))
+
+    def _log_light(self, rec, label, a, b, vi):
+        path = os.path.join(self.session.dir, "light_log.csv")
+        new = not os.path.exists(path)
+        with open(path, "a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["time", "csv", "label", "A_wavelength", "A_OD", "A_preset", "A_percent",
+                            "B_LED_nm", "B_preset", "B_set_mA", "B_measured_mA", "B_measured_V"])
+            w.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), os.path.basename(rec["csv_path"]), label]
+                       + ([a["wl"], a["od"], a["label"], a["pct"]] if a else [""] * 4)
+                       + ([b["led"], b["label"], f"{b['amps'] * 1e3:g}", f"{vi[1] * 1e3:.4f}",
+                           f"{vi[0]:.4f}"] if b else [""] * 5))
+
     # ======================================================
     # 탭 4 · I-T 측정 (pd_it.py 타임라인 로직을 DLL 방식으로 이관)
     # ======================================================
@@ -3772,6 +4159,8 @@ class App(tk.Tk):
             pending.append("• 측정이 아직 진행 중입니다")
         if self._live_is_on:
             pending.append("• BioLED 광원이 켜져 있습니다")
+        if self.tl is not None and self.tl.active:
+            pending.append("• 광원 B가 켜져 있습니다 (Keithley 2400)")
         if self.smu is not None:
             pending.append("• Keithley 4200이 연결돼 있습니다")
         if self.led is not None:
