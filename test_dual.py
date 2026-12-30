@@ -46,7 +46,8 @@ print(open(q.session.dir+'/light_log.csv',encoding='utf-8-sig').read())
 print(q.session.bracket_code(), q.session.export_excel(TMP))
 n=len(q.session.traces); boom=True; q.start_dual(['AB']); pump(lambda:q.busy); assert not sim.out and not lit and len(q.session.traces)==n
 boom=False; q.start_dual(['A','B','AB']); q.after(700,q._abort_evt.set); pump(lambda:q.busy); assert not sim.out and not lit; print('abort traces',len(q.session.traces)-n)
-q.tl_led.set('530'); q._tl_led_changed(); q.tl_ma.set('30'); q.start_dual(['B']); print(msgs[-1]); assert not q.busy
+q.tl_led.set('530'); q._tl_led_changed(); q.tl_ma.set('1001'); q.start_dual(['B']); print(msgs[-1]); assert not q.busy and '1000 mA' in msgs[-1][1]+msgs[-1][2]
+q.tl_ma.set('200'); q._tl_ma_changed(); q.tl_on(); assert sim.rang==1.0 and abs(sim.lev)==.2; q.tl_ma.set('5'); q._tl_ma_changed(); assert sim.rang==.01 and abs(sim.lev)==.005; q.tl_ma.set('90'); q._tl_ma_changed(); assert sim.rang==.1 and abs(sim.lev)==.09; q.tl_off_clicked(); assert not sim.out
 q.tl_ma.set('20'); q.start_dual(['B']); pump(lambda:q.busy); assert seen[-1][2]==-0.02
 # 2400 off 실패
 w=sim.write

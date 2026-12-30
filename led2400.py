@@ -18,19 +18,23 @@ pyvisa 외의 외부 패키지를 쓰지 않으므로 32비트 Python에서도 �
 import atexit
 import json
 import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
 
-# 어떤 설정 파일로도 넘을 수 없는 상한. 100 mA 초과는 시험하지 않았다.
-ABS_MAX_A = 0.100
+# 어떤 설정 파일로도 넘을 수 없는 상한 (두 LED의 정격이자 2400의 1 A 레인지).
+ABS_MAX_A = 1.0
 ABS_MAX_V = 5.0
 
 DEFAULT_LEDS = {
-    # polarity: 전류 부호, max_a: 실제로 시험한 최대 전류, compliance_v: 전압 제한
-    "625": {"polarity": +1, "max_a": 0.100, "compliance_v": 4.0},
-    "530": {"polarity": -1, "max_a": 0.020, "compliance_v": 4.0},
+    # polarity: 전류 부호, max_a: 제품 정격 Max Current (CW), compliance_v: 전압 제한
+    # 정격 출처: thorlabs.com/mounted-leds  M625L4 = 1000 mA, 2.5 V / M530L4 = 1000 mA, 3.6 V
+    # 실제로 점등을 확인한 범위는 625: 100 mA, 530: 20 mA까지다.
+    "625": {"polarity": +1, "max_a": 1.0, "compliance_v": 4.0},
+    "530": {"polarity": -1, "max_a": 1.0, "compliance_v": 4.0},
 }
+OLD_MAX_A = {"625": 0.100, "530": 0.020}    # 예전 기본 상한(시험한 값)
 
 
 class LEDError(RuntimeError):
@@ -46,9 +50,17 @@ class Store:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 self.data = json.load(f)
+            # 예전 기본 상한이 저장된 설정 파일은 정격으로 한 번만 바꾼다.
+            # 그 뒤에 직접 낮춘 값은 건드리지 않는다.
+            if self.data.get("limits") != "spec":
+                for name, old in OLD_MAX_A.items():
+                    led = self.data.get("leds", {}).get(name)
+                    if led and led.get("max_a") == old:
+                        led["max_a"] = DEFAULT_LEDS[name]["max_a"]
+                self.data["limits"] = "spec"
         else:
             self.data = {"leds": json.loads(json.dumps(DEFAULT_LEDS)),
-                         "calibration": {}, "presets": {}}
+                         "calibration": {}, "presets": {}, "limits": "spec"}
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -132,6 +144,7 @@ class LED2400:
     def __init__(self, store=None, resource=None, simulate=False):
         self.store = store or Store()
         self.active = None          # 켜져 있는 LED 이름
+        self._amps = 0.0            # 지금 설정된 전류 크기
         self._rm = None
         self._lock = threading.RLock()   # 측정 스레드와 화면 스레드가 함께 쓴다
         if simulate:
@@ -153,7 +166,7 @@ class LED2400:
             import pyvisa
         except ImportError:
             raise LEDError("pyvisa가 없습니다. 측정 프로그램과 같은 Python에 "
-                           "설치하세요: py -3-32 -m pip install pyvisa")
+                           "설치하세요: \n\"%s\" -m pip install pyvisa" % sys.executable)
         try:
             self._rm = pyvisa.ResourceManager()
         except Exception as e:
@@ -199,7 +212,7 @@ class LED2400:
                   ":SYST:BEEP:STAT OFF",
                   ":ROUT:TERM FRON", ":SYST:RSEN OFF",  # 앞 단자, 2선식
                   ":SOUR:FUNC CURR", ":SOUR:CURR:MODE FIX",
-                  ":SOUR:CURR:RANG %g" % ABS_MAX_A, ":SOUR:CURR:LEV 0",
+                  ":SOUR:CURR:LEV 0",
                   ":SENS:FUNC:CONC ON", ":SENS:FUNC 'VOLT','CURR'",
                   ":SENS:VOLT:NPLC 1", ":FORM:ELEM VOLT,CURR"):
             self._w(c)
@@ -215,10 +228,15 @@ class LED2400:
         volts = float(cfg["compliance_v"])
         if not 0 < volts <= ABS_MAX_V:
             raise LEDError("전압 제한은 %g V 이하여야 합니다." % ABS_MAX_V)
+        # 전류를 담는 가장 작은 레인지를 쓴다. 1 A 레인지에 고정하면 수 mA가 부정확하다.
+        rang = ":SOUR:CURR:RANG %g" % amps
         with self._lock:
             if self.active != name:
                 self.off()          # 극성이 바뀔 때는 반드시 끄고 전환
             try:
+                lower = self.active is not None and amps < self._amps
+                if not lower:
+                    self._w(rang)           # 올릴 때는 레인지를 먼저 넓힌다
                 if self.active is None:
                     self._w(":SENS:VOLT:PROT %g" % volts)
                     self._w(":SENS:VOLT:RANG %g" % volts)
@@ -234,6 +252,9 @@ class LED2400:
                         self._w(":SOUR:CURR:LEV %.6g" % (cfg["polarity"] * amps * frac))
                         time.sleep(0.02)
                 self._w(":SOUR:CURR:LEV %.6g" % (cfg["polarity"] * amps))
+                if lower:
+                    self._w(rang)           # 내릴 때는 전류를 먼저 줄인다
+                self._amps = amps
                 self._check()
                 v, i, tripped = self.read()
                 if tripped or not self.matches(i, amps):
@@ -314,6 +335,7 @@ class _Sim:
 
     def __init__(self):
         self.lev, self.out, self.prot, self.log = 0.0, False, 21.0, []
+        self.rang, self.err = 1e-4, False
 
     def _solve(self):
         if not self.out or self.lev == 0:
@@ -330,6 +352,11 @@ class _Sim:
         self.log.append(c)
         if c.startswith(":SOUR:CURR:LEV"):
             self.lev = float(c.split()[1])
+            self.err |= abs(self.lev) > self.rang * 1.05
+        elif c.startswith(":SOUR:CURR:RANG "):
+            a = abs(float(c.split()[1]))
+            self.rang = next(r for r in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1, 1.0) if a <= r * 1.05)
+            self.err |= abs(self.lev) > self.rang * 1.05
         elif c.startswith(":SENS:VOLT:PROT "):
             self.prot = float(c.split()[1])
         elif c == "*RST":
@@ -342,7 +369,8 @@ class _Sim:
         if c == "*IDN?":
             return "KEITHLEY INSTRUMENTS INC.,MODEL 2400,SIM,C30"
         if c == ":SYST:ERR?":
-            return '0,"No error"'
+            err, self.err = self.err, False
+            return '-222,"Parameter data out of range"' if err else '0,"No error"'
         v, i, t = self._solve()
         return ("1" if t else "0") if "TRIP" in c else "%E,%E" % (v, i)
 
