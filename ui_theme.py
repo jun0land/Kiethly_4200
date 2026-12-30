@@ -215,6 +215,7 @@ def apply(root):
 
     try:
         root.configure(background=BG)
+        root.option_add("*Toplevel.background", BG)
         root.option_add("*Label.background", BG)     # tk.Label만 회색으로 남지 않게
     except Exception:  # noqa: BLE001
         pass

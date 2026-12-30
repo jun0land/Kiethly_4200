@@ -34,7 +34,9 @@ DEFAULT_LEDS = {
     "625": {"polarity": +1, "max_a": 1.0, "compliance_v": 4.0},
     "530": {"polarity": -1, "max_a": 1.0, "compliance_v": 4.0},
 }
-OLD_MAX_A = {"625": 0.100, "530": 0.020}    # 예전 기본 상한(시험한 값)
+OLD_MAX_A = {"625": 0.100, "530": 0.020}    # 예전 기본 상한 = 실제로 켜 본 최대 전류
+# 배선별 극성. shared: HI = 625, LO = 530 (지금 배선). single: LED를 하나씩 심선 = HI, 쉴드 = LO.
+WIRING = {"shared": {"625": +1, "530": -1}, "single": {"625": +1, "530": +1}}
 
 
 class LEDError(RuntimeError):
@@ -74,8 +76,9 @@ class Store:
         except KeyError:
             raise LEDError("등록되지 않은 LED: %s" % name)
 
-    def set_calibration(self, name, points, unit, note=""):
-        """points: [(전류 A, 파워미터 값), ...]  전류는 부호 없이 크기로 적는다."""
+    def set_calibration(self, name, points, unit, note="", **extra):
+        """points: [(전류 A, 파워미터 값), ...]  전류는 부호 없이 크기로 적는다.
+        extra: 계산에 쓰지 않고 함께 남길 원래 측정값 (표, 배경값 등)."""
         self.led(name)
         pts = sorted((float(a), float(p)) for a, p in points)
         if len(pts) < 2:
@@ -88,7 +91,7 @@ class Store:
                                "값을 다시 확인하세요." % (a0 * 1e3, a1 * 1e3))
         self.data["calibration"][name] = {
             "unit": unit, "note": note, "points": [list(p) for p in pts],
-            "date": time.strftime("%Y-%m-%d %H:%M")}
+            "date": time.strftime("%Y-%m-%d %H:%M"), **extra}
         self.save()
 
     def current_for(self, name, power):
@@ -145,6 +148,7 @@ class LED2400:
         self.store = store or Store()
         self.active = None          # 켜져 있는 LED 이름
         self._amps = 0.0            # 지금 설정된 전류 크기
+        self.last = None            # 켠 뒤 마지막으로 되읽은 (전압, 전류). 화면 표시용
         self._rm = None
         self._lock = threading.RLock()   # 측정 스레드와 화면 스레드가 함께 쓴다
         if simulate:
@@ -283,6 +287,7 @@ class LED2400:
                 raise LEDError("출력이 꺼져 있습니다.")
             v, i = (float(x) for x in self.inst.query(":READ?").split(",")[:2])
             trip = self.inst.query(":SENS:VOLT:PROT:TRIP?").strip() == "1"
+            self.last = (v, i)
             return v, i, trip
 
     def off(self):
@@ -291,7 +296,7 @@ class LED2400:
                 return
             self._w(":OUTP OFF")
             self._w(":SOUR:CURR:LEV 0")
-            self.active = None
+            self.active = self.last = None
 
     @contextmanager
     def lit(self, name, amps, settle=0.0):

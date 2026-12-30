@@ -25,10 +25,11 @@ import threading
 import queue
 import time
 import tkinter as tk
+from collections import namedtuple
 from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from led2400 import ABS_MAX_A, LED2400, Store   # 광원 B (pyvisa는 연결할 때만 불러온다)
+from led2400 import ABS_MAX_A, LED2400, OLD_MAX_A, WIRING, Store   # 광원 B (pyvisa는 연결할 때만 불러온다)
 
 # ==========================================================
 # 상수
@@ -99,6 +100,12 @@ for _wl in WAVELENGTHS:
         _label = f"{_wl[:-2]}+{_b} nm"
         LABEL_TO_SYMBOL[_label] = DUAL_SYMBOL
         TRACE_COLORS[_label] = _color
+
+# '지금 켜진 빛'과 조사 구간 막대의 색 (논문 그림과 같은 색). I-V 곡선 색은 분석 앱과
+# 맞춰 둔 것이라 바꾸지 않는다.
+LIGHT_COLORS = {**{PRETTY_LABEL[wl]: TRACE_COLORS[PRETTY_LABEL[wl]] for wl in WAVELENGTHS},
+                "940 nm": "#7030A0", "625 nm": "#D7191C", "530 nm": "#1E8F4E"}
+INVISIBLE = ("940 nm", "850 nm")
 
 # 콤보박스 표시 문자열은 한 곳에서만 정의한다 — 예전에 목록과 복원용 라벨을
 # 따로 하드코딩해두는 바람에, 표기를 바꾸면 프리셋 불러오기가 조용히 깨졌다.
@@ -574,6 +581,7 @@ class BioLED:
         self.handle = None
         self.channels = None     # 장비가 실제로 가진 채널 수 (연결 후 조회)
         self.serial = ""
+        self.lit = {}            # 켜라고 보낸 채널 -> % (BioLED는 되읽을 수 없어 보낸 값을 적는다)
         if dry:
             return
 
@@ -636,10 +644,11 @@ class BioLED:
     def set_percent(self, channel, percent):
         """percent: 0~100 (%). 장치 API는 '0.1%' 단위 정수를 받는다
         (예: 50.0% -> 500)."""
+        self._check_channel(channel)
+        self.lit[channel] = percent
         if self.dry:
             self.log(f"    [LED] ch{channel} NORMAL, {percent}%")
             return
-        self._check_channel(channel)
         self.dll.MTUSB_BLSDriverSetMode(self.handle, channel, BLS_MODE_NORMAL)
         tenths = int(round(percent * 10))
         ret = self.dll.MTUSB_BLSDriverSetNormalCurrent(self.handle, channel, tenths)
@@ -652,10 +661,11 @@ class BioLED:
 
         출력 모드를 먼저 켜면 장치에 남은 이전 세기로 번쩍일 수 있으므로, 0%를
         먼저 넣고 켠다. SDK에 SoftStart 함수가 있지만 인자를 확인하지 못해 쓰지 않는다."""
+        self._check_channel(channel)
+        self.lit[channel] = percent
         if self.dry:
             self.log(f"    [LED] ch{channel} 0 → {percent}% ({ramp_s:g}s)")
             return
-        self._check_channel(channel)
         self.dll.MTUSB_BLSDriverSetNormalCurrent(self.handle, channel, 0)
         self.dll.MTUSB_BLSDriverSetMode(self.handle, channel, BLS_MODE_NORMAL)
         goal, sent, t0 = int(round(percent * 10)), 0, time.time()
@@ -675,12 +685,14 @@ class BioLED:
     def off(self, channel):
         if self.dry:
             self.log(f"    [LED] ch{channel} OFF")
+            self.lit.pop(channel, None)
             return
         self._check_channel(channel)
         try:    # 다음에 켤 때 이전 세기가 남아 있지 않도록 0%로 내려 둔다
             self.dll.MTUSB_BLSDriverSetNormalCurrent(self.handle, channel, 0)
         finally:
             self.dll.MTUSB_BLSDriverSetMode(self.handle, channel, BLS_MODE_DISABLE)
+        self.lit.pop(channel, None)
 
     def close(self):
         if not self.dry and self.dll and self.handle is not None:
@@ -705,7 +717,49 @@ OD_RANGE_DARK = "_dark"       # OD별 Range 표에서 I-T 다크 모드가 쓰�
 LED_RAMP_DEFAULT_S = 0.5     # 광원을 서서히 켜는 시간
 LED_RAMP_MAX_S = 5.0
 IT_AUTO_RANGE_MIN_A = 1e-7   # 프리앰프가 없어도 되는 최저 Range
-IT_EVENT_HEAD = ["Elapsed (s)", "Segment", "LED (%)", "Preset"]
+# 분석 스크립트가 앞의 4열을 읽으므로 순서와 이름을 바꾸지 말고 뒤에만 덧붙인다.
+# LED (%)와 Preset은 항상 광원 A의 값이다. 뒤의 열은 듀얼광 측정에서만 채운다.
+IT_EVENT_HEAD = ["Elapsed (s)", "Segment", "LED (%)", "Preset",
+                 "B LED (nm)", "B set (mA)", "B measured (mA)", "B hole power (uW)", "A on", "B on"]
+IT_DUAL_RANGE = "10uA"       # 듀얼광 I-T의 기본 Range
+IT_B_READ_S = 2.0            # 측정 중 광원 B 전류를 되읽는 간격
+IT_RUN_EXTRA_S = 5.0         # 예상 시간에 더하는 측정 1회당 준비 시간 (어림값)
+# 타임라인의 한 구간. a = 광원 A의 % (None이면 끔), b = 광원 B의 전류 A (None이면 끔)
+Seg = namedtuple("Seg", "a name dur b a_label", defaults=(None, ""))
+
+
+def dual_timeline(steady, off_name, blink, t):
+    """듀얼광 I-T 한 번의 순서: 모두 끔 → 고정광 → 고정광 + 점멸광 반복 → 모두 끔.
+    steady: 고정광 {"a","b","a_label"}, blink: 점멸광 [{"a","b","a_label","name"}, ...]"""
+    on = {"a": None, "b": None, "a_label": "", **steady}
+    hold = Seg(on["a"], off_name, t["steady_s"], on["b"], on["a_label"])
+    line = [Seg(None, "dark", t["pre_s"]), hold]
+    for q in blink:
+        x = {**on, **q}
+        line.append(Seg(x["a"], x["name"], t["on_s"], x["b"], x["a_label"]))
+        line.append(hold._replace(dur=t["off_s"]))
+    return line + [Seg(None, "dark", t["post_s"])]
+
+
+def _tint(color, k=0.13):
+    """색을 흰색과 섞어 옅게 만든다."""
+    return "#" + "".join(f"{round(255 + (int(color[i:i + 2], 16) - 255) * k):02x}" for i in (1, 3, 5))
+
+
+def event_states(rec):
+    """저장된 I-T 기록에서 (시각, A 글자, B 글자, 켜진 점멸광 "A"/"B")를 만든다.
+    꺼짐은 None."""
+    steady, out = rec["info"].get("steady_light"), []
+    for e in rec["events"]:
+        if len(e) > 4:
+            a = (e[3] or f"{e[2]:g} %") if e[8] else None
+            b = f"{e[5]:g} mA" if e[9] else None
+        else:
+            a, b = (e[3] or f"{e[2]:g} %") if len(e) > 2 and e[2] else None, None
+        out.append((e[0], a, b, (b and "B") if steady == "A" else (a and "A")))
+    return out
+
+
 IT_MAX_READS = 4096          # KXCI NR 명령 상한
 IT_COLORS = ["#000000", "#D00000", "#0050D0", "#008000", "#A000A0",
              "#008080", "#806000", "#6A5ACD"]
@@ -782,7 +836,8 @@ class ITSession:
                "csv_path": base + ".csv", "events_path": base + "_events.csv"}
         t_head = "Time (s)" if info["time_source"] == "instrument" else "Time (s, estimated)"
         save_csv(rec["csv_path"], [t_head, "Current (A)", "Status"], data)
-        save_csv(rec["events_path"], IT_EVENT_HEAD, events)
+        save_csv(rec["events_path"], IT_EVENT_HEAD,
+                 [list(e) + [""] * (len(IT_EVENT_HEAD) - len(e)) for e in events])
         self.traces.append(rec)
         self._save_meta()
         return rec
@@ -806,17 +861,23 @@ class ITSession:
         ws = wb.active
         ws.title = "Summary"
         ws.append(["Sheet", "Label", "Range I", "Bias (V)", "Interval (s)", "Time source",
-                   "Wavelength", "OD", "Presets", "LED ramp (s)"])
+                   "Wavelength", "OD", "Presets", "LED ramp (s)", "Mode", "Steady light",
+                   "B LED (nm)", "B set (mA)", "B hole power (uW)", "B calibration date"])
         for k, t in enumerate(self.traces, 1):
             i = t["info"]
             ws.append([f"IT{k}", t["label"], t["range_i_str"], i["bias_V"],
                        i["interval_s"], i["time_source"], i.get("wavelength", ""), i.get("od", ""),
-                       ", ".join(f"{q['label']} ({q['percent']}%)" for q in i.get("presets", [])), i.get("ramp_s", "")])
+                       ", ".join(f"{q['label']} ({q['percent']}%)" for q in i.get("presets", [])), i.get("ramp_s", ""),
+                       *([i["mode"], i["steady_light"], i["b_led_nm"],
+                          ", ".join(f"{x:g}" for x in i["b_set_mA"]),
+                          ", ".join("" if x is None else f"{x:g}" for x in i["b_hole_uW"]),
+                          i["b_calibration_date"]] if i.get("mode") == "dual" else [""] * 6)])
             s = wb.create_sheet(f"IT{k}")
             s.append(["Time (s)", "Current (A)", "Status", None, *IT_EVENT_HEAD])
             for r, d in enumerate(t["data"]):
-                e = t["events"][r] if r < len(t["events"]) else (None,) * 4
-                s.append([d[0], d[1], d[2], None, *e])
+                e = t["events"][r] if r < len(t["events"]) else ()
+                s.append([d[0], d[1], d[2], None, *(None if x == "" and k > 3 else x
+                                                    for k, x in enumerate(e))])
         stamp = datetime.now().strftime("%y%m%d_%H%M%S")
         path = os.path.join(out_dir, f"({safe_filename(sample_name or self.sample_name)})"
                                      f"_IT_{stamp}.xlsx")
@@ -1078,14 +1139,14 @@ HELP_TEXT = """\
       사람이 손으로 끼우는 것이라 프로그램이 알 수 없지만, 같은 %라도 OD가
       다르면 실제 광량이 다르므로 "이 파장 · 이 OD"로 묶어서 등록해야
       나중에 헷갈리지 않는다. 새 OD 값(예: OD2)은 그 칸에 직접 입력하고
-      "편집 → 현재 세기를 새 프리셋으로"를 누르면 새로 생긴다.
+      "프리셋 추가"를 누르면 새로 생긴다.
 
     - ★ A(BioLED) 칸의 슬라이더 — BioLED 전용 소프트웨어를 따로 띄울 필요 없이
       여기서 바로 광량을 맞춘다. 사용 순서:
         ① 파장·OD 선택 → ② "켜기" → ③ 슬라이더를 드래그하거나 숫자칸을
         클릭하고 ↑/↓ 키로 0.1 %씩 미세조정 (BioLED에 즉시 반영됨)
         → ④ 파워미터가 원하는 값(예: 1 mW)을 가리키면
-        → ⑤ "편집 → 현재 세기를 새 프리셋으로" → 이름만 입력(예: `1 mW`)
+        → ⑤ "프리셋 추가" → 이름만 입력(예: `1 mW`)
       **세기를 다시 타이핑할 필요가 없다** — 지금 슬라이더에 있는 값이 그대로
       저장된다. 이름 입력창은 **커서가 자동으로 들어가 있어** 바로 타이핑하면
       되고, Enter로 확인 / Esc로 취소된다.
@@ -1095,7 +1156,7 @@ HELP_TEXT = """\
     - 프리셋은 cli_tools\\bioled_controller.py와 같은 파일을 공유하므로 거기서
       등록한 것도 그대로 보인다(그쪽도 OD별로 나뉘어 있다). 파장·OD를 바꾸면
       그 조합에 등록된 프리셋만 자동으로 드롭다운에 나타난다.
-    - 프리셋 수정·삭제는 드롭다운에서 프리셋을 고른 뒤 "편집"을 누른다.
+    - 프리셋 수정·삭제는 드롭다운에서 프리셋을 고른 뒤 바로 아래 단추를 누른다.
     - Dark 세 가지와 광원 A / B / A+B 단추로 한 트레이스씩 쌓는다.
     - 가운데 그래프에 측정된 트레이스가 |전류| 로그스케일로 즉시 겹쳐 그려진다
       (KITE 화면처럼 누적해서 볼 수 있다). 전류가 정확히 0으로 읽히면 그래프
@@ -1118,6 +1179,10 @@ HELP_TEXT = """\
     · 다크만: 측정 시간(예: 120초)을 넣고 시작. 광원은 한 번도 켜지 않는다.
     · 광원 켜고 끄기 반복: 파장·OD에 등록한 세기 프리셋을 낮은 것부터 사용.
       Range를 '자동'으로 두면 시작 전에 가장 강한 세기를 약 3초 켠다.
+    · 듀얼광: 고정광을 켜 둔 채 점멸광을 약한 세기부터 켜고 끈다.
+      '세기 고르기'에서 쓸 프리셋을 고른다. 고정광을 여러 개 고르거나 Bias를
+      "-1, 1"처럼 넣으면 차례로 측정하고, 하나가 끝날 때마다 저장한다.
+      Range는 고정값만 쓴다(기본 10uA). 그래프 위 막대로 순서를 확인할 것.
     · 측정이 끝나면 CSV가 자동 저장되고 그래프에 겹쳐 그려진다.
     · 새 소자를 잴 때는 '새 I-T 세션 시작'을 누른다.
 
@@ -1186,9 +1251,13 @@ HELP_TEXT = """\
 6. 광원 B (2400) / 듀얼광
 ─────────────────────────
   - 오른쪽 위에서 2400을 연결하고, I-V 탭의 B 칸에서 LED와 전류(mA)를
-    정한다. 파워미터를 보며 맞춘 뒤 "편집"에서 이름을 붙여 저장한다.
+    정한다. 파워미터를 보며 맞춘 뒤 "프리셋 추가"로 이름을 붙여 저장한다.
   - B: 광원 B만 켜고 측정.  A+B: 위에서 고른 BioLED와 동시에 켜고 측정.
   - A → B → A+B: 같은 조건으로 세 번 이어서 측정. Dark는 따로 잰다.
+  - "교정표"에 전류와 2 mm 구멍을 지난 광량을 적어 두면 "uW로 추가"로
+    원하는 광량의 프리셋을 만들 수 있다. 새로 교정하면 전류를 다시 계산한다.
+  - 창 맨 위 줄에 지금 켜진 빛이 항상 보인다. A는 보낸 설정값, B는 2400에서
+    되읽은 전류다. 940·850 nm는 켜져 있어도 눈에 보이지 않는다.
   - 측정별 광원 조건은 세션 폴더의 light_log.csv에 남는다.
   - 프로그램이 멈추거나 GPIB가 빠지면 2400 앞면 OUTPUT 버튼으로 끈다.
 """
@@ -1220,6 +1289,9 @@ class App(tk.Tk):
         self.it_session = None   # ITSession (I-T 탭)
         self._it_live = None     # I-T 측정 중 실시간으로 그릴 점
         self._it_live_total = 0.0
+        self._it_now = None      # 진행 중인 I-T의 순서와 시작 시각 (막대 표시용)
+        self._a_ctx = ("", "")   # 광원 A로 지금 쓰는 (파장 키, OD)
+        self._bias_now = None    # I-T에서 지금 걸린 전압
         self.led_ramp_var = tk.StringVar(
             value=str(self.presets_cfg.get("led_ramp_s", LED_RAMP_DEFAULT_S)))
         self._comp_limit = {}    # Range를 낮추기 전의 (일부러 낮게 둔) 컴플라이언스
@@ -1283,6 +1355,7 @@ class App(tk.Tk):
                                          fg="#c0392b" if bad else "#1a1a1a")
         except queue.Empty:
             pass
+        self._refresh_light_strip()
         self._drain_after_id = self.after(150, self._drain_queue)
 
     def _apply_scaled_geometry(self, ui_theme):
@@ -1345,6 +1418,8 @@ class App(tk.Tk):
                 # 기본 배경색을 기억해뒀다가 그 값으로 되돌린다.
                 lbl.config(text="○ 대기", background=self._busy_lbl_bg,
                            foreground="#666")
+        if not busy:
+            self._refresh_it_plan()     # 지금 시각 선을 지우고 다음 순서를 보인다
 
     def abort_measurement(self):
         """진행 중인 측정을 중단한다.
@@ -1407,6 +1482,7 @@ class App(tk.Tk):
     def _build(self):
         # 맨 아래: 로그 한 줄. '펼치기'를 누르면 전체 로그가 보인다 (모든 탭 공용).
         self._build_log_bar()
+        self._build_light_strip()
 
         body = ttk.Frame(self)
         body.pack(fill="both", expand=True, padx=8, pady=(6, 0))
@@ -1444,6 +1520,60 @@ class App(tk.Tk):
             messagebox.showinfo("측정 중", "측정이 끝난 뒤에 바꿀 수 있습니다.")
             return
         self.dry_run.set(not self.dry_run.get())
+
+    # ---------- 지금 켜진 빛 (모든 탭 공용) ----------
+    def _build_light_strip(self):
+        strip = ttk.Frame(self, padding=(14, 7, 14, 0))
+        strip.pack(side="top", fill="x")
+        self.light_lbls = {}
+        for key, side in (("A", "left"), ("B", "left"), ("both", "left"), ("bias", "right")):
+            lbl = tk.Label(strip, font=("", 11, "bold"), anchor="w")
+            lbl.pack(side=side, padx=(0, 22) if side == "left" else 0)
+            self.light_lbls[key] = lbl
+        self._strip_now = None
+        self._refresh_light_strip()
+
+    def _light_texts(self):
+        """상태 띠에 적을 {칸: (글자, 색)}. 손으로 켰든 측정이 켰든 장비에 보낸 명령을 따른다."""
+        out = {}
+        lit = dict(self.led.lit) if self.led is not None else {}
+        if self.led is None:
+            out["A"] = ("○ A 미연결", "#999")
+        elif not lit:
+            out["A"] = ("○ A 꺼짐", "#777")
+        else:
+            wl, od = self._a_ctx
+            name, pct = PRETTY_LABEL.get(wl, "BioLED"), next(iter(lit.values()))
+            label = next((q["label"] for q in self.led_presets.get(wl, {}).get(od, [])
+                          if abs(q["percent"] - pct) < 0.05), "")
+            level = f"{label} ({pct:g} %)" if label else f"{pct:g} %"
+            out["A"] = (f"● A {name} · {od} · {level} 설정값"
+                        + (" · 눈에 안 보임" if name in INVISIBLE else ""),
+                        LIGHT_COLORS.get(name, UI_OK))
+        tl = self.tl
+        led, last = (tl.active, tl.last) if tl is not None else (None, None)
+        if tl is None:
+            out["B"] = ("○ B 미연결", "#999")
+        elif not led:
+            out["B"] = ("○ B 꺼짐", "#777")
+        else:
+            text = f"● B {led} nm · "
+            if last is None:
+                text += "켜는 중"
+            else:
+                uw = self._b_uw(led, last[1])
+                text += f"{abs(last[1]) * 1e3:.4g} mA" + ("" if uw is None else f" · {uw:.3g} uW")
+            out["B"] = (text, LIGHT_COLORS.get(f"{led} nm", UI_OK))
+        out["both"] = ("A+B 동시 조사 중" if lit and led else "", "#c53a17")
+        out["bias"] = ("" if self._bias_now is None else f"Bias {self._bias_now:+g} V", "#1a1a1a")
+        return out
+
+    def _refresh_light_strip(self):
+        now = self._light_texts()
+        if now != self._strip_now:
+            self._strip_now = now
+            for key, (text, color) in now.items():
+                self.light_lbls[key].config(text=text, fg=color)
 
     def _build_log_bar(self):
         line = ttk.Frame(self, padding=(10, 3))
@@ -1487,10 +1617,10 @@ class App(tk.Tk):
     def _line(parent):
         return tk.Frame(parent, background="#e3deda", width=1, height=1)
 
-    def _section(self, parent, title="", mark=""):
+    def _section(self, parent, title="", mark="", gap=5):
         """왼쪽 조작 칸의 한 구획. 상자 대신 얇은 선으로 나눈다. (본문, 제목 줄)을 준다."""
         box = ttk.Frame(parent)
-        box.pack(fill="x", pady=(0, 5))
+        box.pack(fill="x", pady=(0, gap))
         self._line(box).pack(fill="x", pady=(0, 6))
         head = ttk.Frame(box)
         if title:
@@ -1505,14 +1635,15 @@ class App(tk.Tk):
         f.pack(fill="x", pady=pady)
         return f
 
-    def _menu_button(self, parent, text, items):
-        """누르면 항목이 펼쳐지는 단추 (자주 쓰지 않는 기능을 모아 둔다)."""
-        mb = ttk.Menubutton(parent, text=text, width=4)
-        menu = tk.Menu(mb, tearoff=0)
-        for label, cmd in items:
-            menu.add_command(label=label, command=cmd)
-        mb["menu"] = menu
-        return mb
+    def _button_row(self, parent, items, lock=False):
+        """폭을 똑같이 나눈 작은 단추 한 줄."""
+        row = self._row(parent, pady=(5, 0))
+        for k, (text, cmd) in enumerate(items):
+            b = ttk.Button(row, text=text, style="Small.TButton", command=cmd, width=-1)
+            b.pack(side="left", fill="x", expand=True, padx=(0 if k == 0 else 4, 0))
+            if lock:
+                self._register_busy_widget(b)
+        return row
 
     def _status_row(self, parent):
         """측정 상태 + 중단 단추."""
@@ -1533,30 +1664,52 @@ class App(tk.Tk):
         left.pack(side="left", fill="y", padx=(0, 10))
         left.pack_propagate(False)
         bottom = ttk.Frame(left)
-        upper = ttk.Frame(left)
+        # 화면이 낮으면 위쪽 칸만 스크롤한다 (측정 단추는 항상 바닥에 보인다)
+        host = ttk.Frame(left)
+        cv = tk.Canvas(host, highlightthickness=0, background=ttk.Style(self).lookup("TFrame", "background"),
+                       width=1, height=1)
+        left._sb = ttk.Scrollbar(host, orient="vertical", command=cv.yview)
+        cv.config(yscrollcommand=left._sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        upper = ttk.Frame(cv)
+        win = cv.create_window(0, 0, window=upper, anchor="nw")
+        cv.bind("<Configure>", lambda e: cv.itemconfig(win, width=e.width))
+        left._host, left._cv = host, cv
         return left, upper, bottom
 
     def _pack_left(self, left, upper, bottom):
         """공간이 넉넉하면 위에서부터 이어 붙이고, 모자라면 측정 칸을 바닥에 고정한다."""
+        host, cv, sb = left._host, left._cv, left._sb
+
         def place(_e=None):
-            tight = upper.winfo_reqheight() + bottom.winfo_reqheight() > left.winfo_height() > 1
-            want = "bottom" if tight else "top"
-            if getattr(left, "_side", None) == want:
+            need = upper.winfo_reqheight()
+            cv.config(height=need, scrollregion=(0, 0, 1, need))
+            tight = need + bottom.winfo_reqheight() > left.winfo_height() > 1
+            if getattr(left, "_tight", None) == tight:
                 return
-            left._side = want
-            upper.pack_forget()
+            left._tight = tight
+            host.pack_forget()
             bottom.pack_forget()
             if tight:
-                bottom.pack(side="bottom", fill="x")
-                upper.pack(side="top", fill="both", expand=True)
+                bottom.pack(side="bottom", fill="x", pady=(4, 0))
+                sb.pack(side="right", fill="y", before=cv)
+                host.pack(side="top", fill="both", expand=True)
             else:
-                upper.pack(side="top", fill="x")
+                sb.pack_forget()
+                cv.yview_moveto(0)
+                host.pack(side="top", fill="x")
                 bottom.pack(side="top", fill="x")
+
+        def wheel(e):
+            # 숫자 칸·목록 위에서는 값이 바뀌므로 스크롤하지 않는다
+            if left._tight and str(e.widget).startswith(str(upper)) and \
+                    e.widget.winfo_class() not in ("TSpinbox", "TCombobox", "TScale"):
+                cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        self.bind_all("<MouseWheel>", wheel, add="+")
         left.bind("<Configure>", place)
         upper.bind("<Configure>", place)
-        left._side = "top"
-        upper.pack(side="top", fill="x")
-        bottom.pack(side="top", fill="x")
+        left._tight = None
+        place()
 
     def _entry(self, parent, label, var, width=6, unit=""):
         ttk.Label(parent, text=label, style="Muted.TLabel").pack(side="left")
@@ -1676,6 +1829,11 @@ class App(tk.Tk):
                 self.live_off()
             except Exception:  # noqa: BLE001
                 pass
+            for ch in list(self.led.lit):       # 측정이 켠 다른 포트도 남기지 않는다
+                try:
+                    self.led.off(ch)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"⚠ BioLED {ch}번을 끄지 못했습니다. 본체 전원을 확인하세요: {e}")
             try:
                 self.led.close()
             except Exception as e:  # noqa: BLE001
@@ -1771,6 +1929,10 @@ class App(tk.Tk):
             row, text="장비 연결 모두 해제", command=self.disconnect_all)).pack(side="left")
         row = self._row(parent, pady=(4, 0))
         self._entry(row, "광원 서서히 켜기", self.led_ramp_var, 6, "초 (0 = 바로 켜기, 최대 5)")
+        self.tl_single_var = tk.BooleanVar(value=self.tl_store.data.get("wiring") == "single")
+        self._register_busy_widget(ttk.Checkbutton(
+            parent, text="광원 B: LED를 하나씩 HI/LO에 연결함 (체크 해제 = HI 625, LO 530)",
+            variable=self.tl_single_var, command=self._set_tl_wiring)).pack(anchor="w", pady=(4, 0))
 
     def _build_smu_panel(self, parent):
         ttk.Label(parent, text="SMU 구성", style="Head.TLabel").pack(anchor="w", pady=(0, 4))
@@ -2149,7 +2311,7 @@ class App(tk.Tk):
         self.session_lbl.pack(anchor="w", pady=(0, 3))
 
         # ---- 광원 A ----
-        box, head = self._section(upper, "BioLED", "A")
+        box, head = self._section(upper, "BioLED", "A", gap=14)
         # 지금 실제로 빛이 나오고 있는지를 항상 표시 (버튼만으로는 상태를 알 수 없음)
         self.live_state_lbl = tk.Label(head, text="○ 꺼짐", anchor="e",
                                        font=("", 9, "bold"), fg="#666")
@@ -2162,10 +2324,6 @@ class App(tk.Tk):
         self.od_combo = ttk.Combobox(row, textvariable=self.od_var, width=5)
         self.od_combo.pack(side="left", padx=5)
         self.preset_pct_var = tk.StringVar()
-        self._menu_button(row, "편집", (
-            ("현재 세기를 새 프리셋으로...", self.add_led_preset),
-            ("고른 프리셋 수정...", self.edit_led_preset),
-            ("고른 프리셋 삭제", self.delete_led_preset))).pack(side="right", padx=(5, 0))
         self.pct_combo = ttk.Combobox(row, textvariable=self.preset_pct_var, width=10, state="readonly")
         self.pct_combo.pack(side="left", fill="x", expand=True)
         # 변수 trace가 아니라 <<ComboboxSelected>>로 거는 이유는 _on_preset_selected 참고.
@@ -2197,11 +2355,15 @@ class App(tk.Tk):
                              ("<Down>", -0.1), ("<Left>", -0.1)):
             self.live_scale.bind(_key, lambda e, d=_delta: self._on_live_scale_key(d))
 
+        self._button_row(box, (("프리셋 추가", self.add_led_preset),
+                               ("프리셋 수정", self.edit_led_preset),
+                               ("프리셋 삭제", self.delete_led_preset)))
+
         # ---- 광원 B ----
         self._build_tl_box(upper)
 
-        # ---- 공통 조건 ----
-        box, _ = self._section(upper)
+        # ---- 공통 조건 (낮은 화면에서도 보이게 바닥 쪽에 둔다) ----
+        box, _ = self._section(bottom)
         row = self._row(box, pady=0)
         ttk.Label(row, text="Range I", style="Muted.TLabel").pack(side="left")
         ranges = [RANGE_LABELS[v] for v in FIXED_RANGES_A]
@@ -2537,6 +2699,7 @@ class App(tk.Tk):
                 self.led.off(self.led_settings["channels"][self._live_wl]["channel"])
                 self.log(f"[LED] 파장 변경 — {PRETTY_LABEL[self._live_wl]} 끔")
             ch_info = self.led_settings["channels"][wl]
+            self._a_ctx = (wl, self.od_var.get().strip() or DEFAULT_OD)
             if self._live_wl == wl:
                 self.led.set_percent(ch_info["channel"], pct)
             else:       # 꺼져 있던 광원을 새로 켜는 경우에만 서서히 올린다
@@ -2584,7 +2747,7 @@ class App(tk.Tk):
             return
         wl = self._wl_key()
         self.log(f"[LED] {PRETTY_LABEL[wl]} 실시간 조절 켜짐 @ {self.live_pct_var.get():.1f}% "
-                "— 파워미터 보며 맞춘 뒤 '편집 → 현재 세기를 새 프리셋으로'")
+                "— 파워미터 보며 맞춘 뒤 '프리셋 추가'")
         self._refresh_live_state()
 
     def live_off(self):
@@ -2801,11 +2964,11 @@ class App(tk.Tk):
     # ---------- 체크 목록 (I-V 탭·I-T 탭 공용) ----------
     # 체크(☑)는 '버튼을 적용할 대상'이라는 뜻 하나로만 쓴다. 그래프에 보이는지는
     # 옆의 '그래프' 칸에 글자로 따로 보여준다.
-    def _make_check_list(self, parent, height, get_traces, refresh):
+    def _make_check_list(self, parent, height, get_traces, refresh, label_w=110):
         sc = self.theme.get("scale", 1.0)
         tree = ttk.Treeview(parent, columns=("pick", "label", "range", "show"),
                             show="headings", height=height, selectmode="none")
-        for col, text, width, stretch in (("pick", "☐", 30, False), ("label", "라벨", 110, True),
+        for col, text, width, stretch in (("pick", "☐", 30, False), ("label", "라벨", label_w, True),
                                           ("range", "Range I", 64, False),
                                           ("show", "그래프", 52, False)):
             tree.heading(col, text=text)
@@ -3196,6 +3359,9 @@ class App(tk.Tk):
         # 광전류와 같은 조건이 목적이므로 "same"은 Range도 항상 광전류와 동일하게 쓴다.
         range_A = ms["range_A"] if (ms["range_dark_same"] or which == "same") else None
         label = "Dark"
+        if self.led is not None and (self.led.lit or self._live_is_on):
+            self.log("[측정] Dark를 재기 전에 켜져 있던 BioLED를 끕니다")
+            self._it_all_leds_off()
         self.log(f"[측정] Dark {d['start']}V→{d['stop']}V ...")
         data = self._do_sweep(sweep_ch, chans, ms, d["start"], d["stop"], d["step"],
                               d["compliance"], range_A)
@@ -3221,6 +3387,7 @@ class App(tk.Tk):
                 raise RuntimeError(f"먼저 {PRETTY_LABEL[wl]} · {od}의 세기 프리셋을 선택/등록하세요.")
             pct = presets[sel]["percent"]
             ch_info = self.led_settings["channels"][wl]
+            self._a_ctx = (wl, od)
             self.led.turn_on(ch_info["channel"], pct, self._led_ramp_s(), self._abort_evt.is_set)
             self.log(f"[LED] {wl} · {od} @ {pct}% 켬")
         else:
@@ -3265,7 +3432,7 @@ class App(tk.Tk):
     def _build_tl_box(self, parent):
         """I-V 탭의 광원 B(2400) 구획."""
         reg = self._register_busy_widget
-        box, head = self._section(parent, "Thorlabs LED (2400)", "B")
+        box, head = self._section(parent, "Thorlabs LED (2400)", "B", gap=14)
         self.tl_state = tk.Label(head, anchor="e", font=("", 9, "bold"))
         self.tl_state.pack(side="right")
         row = self._row(box)
@@ -3274,9 +3441,6 @@ class App(tk.Tk):
         for n in names:
             reg(ttk.Radiobutton(row, text=f"{n} nm", value=n, variable=self.tl_led,
                                 command=self._tl_led_changed)).pack(side="left", padx=(0, 8))
-        reg(self._menu_button(row, "편집", (
-            ("현재 전류를 새 프리셋으로...", self.tl_add_preset),
-            ("고른 프리셋 삭제", self.tl_del_preset)))).pack(side="right", padx=(5, 0))
         self.tl_combo = reg(ttk.Combobox(row, width=10, state="readonly"))
         self.tl_combo.pack(side="left", fill="x", expand=True)
         self.tl_combo.bind("<<ComboboxSelected>>", self._tl_preset_picked)
@@ -3292,6 +3456,10 @@ class App(tk.Tk):
         for text, cmd, px in (("끄기", self.tl_off_clicked, (3, 0)), ("켜기", self.tl_on, 0)):
             reg(ttk.Button(row, text=text, style="Small.TButton", width=4,
                            command=cmd)).pack(side="right", padx=px)
+        self._button_row(box, (("프리셋 추가", self.tl_add_preset),
+                               ("uW로 추가", self.tl_add_uw_preset),
+                               ("프리셋 삭제", self.tl_del_preset),
+                               ("교정표", self.tl_calibrate)), lock=True)
         self.tl_settle = tk.StringVar(value=str(self.tl_store.data.get("settle_s", 2.0)))
         self._tl_led_changed()
 
@@ -3407,12 +3575,181 @@ class App(tk.Tk):
     def _tl_apply(self):
         """켜져 있을 때만 새 전류를 바로 반영한다."""
         if self.tl and self.tl.active:
+            if not self._tl_confirm_input(self.tl._amps):
+                self.tl_ma.set(f"{self.tl._amps * 1e3:g}")
+                self.tl_combo.set("")
+                return
             self._tl_try("광원 B 세기 적용 실패", lambda: self._tl_show(
                 self.tl.on(self.tl_led.get(), self._tl_amps())))
+
+    def _tl_confirm(self, led, amps, was=0.0):
+        """두 LED가 이어진 배선에서 켜 본 적 없는 큰 전류면 한 번 더 확인받는다."""
+        lim = OLD_MAX_A.get(led)
+        if (self.tl_store.data.get("wiring", "shared") == "single" or lim is None
+                or amps <= lim * (1 + 1e-6) or was > lim * (1 + 1e-6)):
+            return True
+        return messagebox.askyesno("광원 B 전류 확인", (
+            f"{led} nm에 {amps * 1e3:g} mA를 흘립니다. 실제로 켜 본 범위는 {lim * 1e3:g} mA까지입니다.\n\n"
+            "지금 배선(HI = 625, LO = 530)에서는 켜지 않은 LED에도 같은 전류가 역방향으로 "
+            "흐르는 것으로 추정됩니다. 꺼진 LED가 손상될 수 있습니다.\n\n"
+            "LED를 하나씩 HI/LO에 연결했다면 '장비 · 측정 설정' 탭에서 배선 설정을 바꾸세요.\n\n"
+            "그래도 켤까요?"), icon="warning", default="no")
+
+    def _tl_confirm_input(self, was=0.0):
+        try:
+            amps = self._tl_amps()
+        except ValueError:
+            return True             # 잘못된 값은 켜는 쪽에서 막고 알린다
+        return self._tl_confirm(self.tl_led.get(), amps, was)
+
+    def _set_tl_wiring(self):
+        """광원 B 배선 설정. 극성도 함께 바뀌므로 출력을 끄고 바꾼다."""
+        single = self.tl_single_var.get()
+        if self.tl and self.tl.active and not self._tl_try("광원 B 끄기 실패", self.tl.off):
+            self.tl_single_var.set(not single)
+            return
+        if not messagebox.askyesno("광원 B 배선", (
+                "LED 하나만 연결한 배선으로 바꿉니다.\n\n  BNC 심선 → INPUT/OUTPUT HI\n  BNC 쉴드 → INPUT/OUTPUT LO\n\n"
+                "530 nm의 극성이 +로 바뀌고, 큰 전류 경고가 꺼집니다.\n실제 배선을 이렇게 바꾸셨습니까?"
+                if single else
+                "두 LED를 함께 연결한 배선으로 되돌립니다.\n\n  HI = 625 nm,  LO = 530 nm\n\n"
+                "530 nm의 극성이 -로 바뀝니다. 실제 배선이 이렇습니까?"), icon="warning", default="no"):
+            self.tl_single_var.set(not single)
+            return
+        key = "single" if single else "shared"
+        for name, pol in WIRING[key].items():
+            if name in self.tl_store.data["leds"]:
+                self.tl_store.data["leds"][name]["polarity"] = pol
+        self.tl_store.data["wiring"] = key
+        self.tl_store.save()
+        self._tl_show()
+        self.log("[2400] 배선 설정: " + ("LED 하나씩 HI/LO" if single else "HI = 625, LO = 530"))
+
+    def tl_add_uw_preset(self):
+        """교정표에서 원하는 광량(구멍 값)의 전류를 찾아 프리셋으로 만든다."""
+        led = self.tl_led.get()
+        cal = self.tl_store.data["calibration"].get(led)
+        if not cal:
+            messagebox.showinfo("uW 프리셋", f"{led} nm의 교정표가 없습니다. '교정표'에서 먼저 입력하세요.")
+            return
+        lo, hi = cal["points"][0][1], cal["points"][-1][1]
+        text = self._ask_focused("uW 프리셋", f"{led} nm · 교정 {cal['date']}\n\n"
+                                 f"구멍을 지난 광량(uW)을 입력하세요 ({lo:.4g} ~ {hi:.4g}):")
+        if not text:
+            return
+        try:
+            uw = float(text)
+            ma = round(self.tl_store.current_for(led, uw) * 1e3, 4)
+            if ma > self._tl_limit_ma():
+                raise ValueError(f"{ma:g} mA가 필요해 상한 {self._tl_limit_ma():g} mA를 넘습니다.")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showwarning("uW 프리셋", str(e))
+            return
+        self._tl_presets().append({"label": f"{uw:g} uW", "mA": ma, "uW": uw})
+        self.tl_store.save()
+        self._tl_fill()
+        self.tl_combo.current(len(self._tl_presets()) - 1)
+        self._tl_preset_picked()
+        self.log(f"[2400] 프리셋 추가: {led} nm · {uw:g} uW ({ma:g} mA, 교정 {cal['date']})")
+
+    def save_tl_calibration(self, led, rows, bg_total, bg_hole, note):
+        """rows: [(mA, 전체 uW 또는 None, 구멍 uW), ...]. 배경을 뺀 구멍 값으로 교정을 저장한다."""
+        self.tl_store.set_calibration(
+            led, [(ma / 1e3, hole - bg_hole) for ma, _t, hole in rows], "uW", note,
+            rows=[list(x) for x in rows], bg_total=bg_total, bg_hole=bg_hole)
+        changed = []        # uW로 만든 프리셋은 새 교정값에 맞춰 전류를 다시 계산한다
+        for q in self.tl_store.data.setdefault("station_presets", {}).get(led, []):
+            if "uW" not in q:
+                continue
+            try:
+                ma = round(self.tl_store.current_for(led, q["uW"]) * 1e3, 4)
+                changed.append(f"{q['label']}: {q['mA']:g} → {ma:g} mA")
+                q["mA"] = ma
+            except Exception:  # noqa: BLE001
+                changed.append(f"{q['label']}: 새 교정 범위 밖이라 {q['mA']:g} mA 그대로 둡니다")
+        self.tl_store.save()
+        self.log(f"[2400] {led} nm 교정 저장: {len(rows)}점"
+                 + (" / 프리셋 " + ", ".join(changed) if changed else ""))
+        return changed
+
+    def tl_calibrate(self):
+        led = self.tl_led.get()
+        cal = self.tl_store.data["calibration"].get(led) or {}
+        top = tk.Toplevel(self)
+        top.title(f"광원 B 교정표 — {led} nm")
+        top.transient(self)
+        top.resizable(False, False)
+        ttk.Label(top, text=f"{led} nm · 전류와 광량", style="H2.TLabel").pack(
+            padx=14, pady=(14, 2), anchor="w")
+        ttk.Label(top, justify="left", style="Muted.TLabel", text=(
+            "· 계산에는 2 mm 구멍을 지난 값에서 배경값을 뺀 값을 씁니다. 전체 광량은 기록만 합니다.\n"
+            "· 두 줄 이상 필요하고, 표의 범위를 벗어난 값은 계산하지 않습니다.\n"
+            f"· 마지막 교정: {cal.get('date', '없음')}")).pack(padx=14, pady=(0, 8), anchor="w")
+        grid = ttk.Frame(top)
+        grid.pack(padx=14, anchor="w")
+        for j, h in enumerate(("전류 (mA)", "전체 광량 (uW)", "구멍을 지난 광량 (uW)")):
+            ttk.Label(grid, text=h, style="Muted.TLabel").grid(row=0, column=j, padx=3, sticky="w")
+        cells = []
+
+        def add_row(vals=("", "", "")):
+            line = []
+            for j, v in enumerate(vals):
+                var = tk.StringVar(value="" if v is None else f"{v}")
+                ttk.Entry(grid, textvariable=var, width=18).grid(row=len(cells) + 1, column=j, padx=3, pady=2)
+                line.append(var)
+            cells.append(line)
+        old = cal.get("rows") or [[a * 1e3, None, w] for a, w in cal.get("points", [])]
+        for v in old + [("", "", "")] * max(1, 6 - len(old)):
+            add_row(v)
+        row = ttk.Frame(top)
+        row.pack(padx=14, pady=(6, 4), fill="x")
+        bg_t = tk.StringVar(value=f"{cal.get('bg_total', 0)}")
+        bg_h = tk.StringVar(value=f"{cal.get('bg_hole', 0)}")
+        self._entry(row, "LED를 끈 배경값   전체", bg_t, 8, "uW")
+        self._entry(row, "구멍", bg_h, 8, "uW")
+        ttk.Button(row, text="줄 추가", style="Small.TButton", width=-1,
+                   command=add_row).pack(side="right")
+        row = ttk.Frame(top)
+        row.pack(padx=14, fill="x")
+        note = tk.StringVar(value=cal.get("note", ""))
+        ttk.Label(row, text="메모 (광원 위치 등)", style="Muted.TLabel").pack(side="left")
+        ttk.Entry(row, textvariable=note).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        def save():
+            try:
+                rows = []
+                for n, line in enumerate(cells, 1):
+                    ma, total, hole = (v.get().strip() for v in line)
+                    if not (ma or total or hole):
+                        continue
+                    if not (ma and hole):
+                        raise ValueError(f"{n}번째 줄에 전류와 구멍 값을 모두 입력하세요.")
+                    rows.append((float(ma), float(total) if total else None, float(hole)))
+                if any(not 0 < x[0] <= self._tl_limit_ma() for x in rows):
+                    raise ValueError(f"전류는 0 초과 {self._tl_limit_ma():g} mA 이하로 입력하세요.")
+                changed = self.save_tl_calibration(led, rows, float(bg_t.get() or 0),
+                                                   float(bg_h.get() or 0), note.get().strip())
+            except Exception as e:  # noqa: BLE001
+                messagebox.showwarning("교정표", f"저장하지 않았습니다.\n\n{e}", parent=top)
+                return
+            top.destroy()
+            self._tl_led_changed()
+            if changed:
+                messagebox.showinfo("교정 저장", "uW 프리셋의 전류를 새 교정값으로 바꿨습니다.\n\n"
+                                    + "\n".join(changed))
+        btns = ttk.Frame(top)
+        btns.pack(padx=14, pady=12)
+        ttk.Button(btns, text="저장", style="Accent.TButton", command=save).pack(side="left", padx=4)
+        ttk.Button(btns, text="취소", command=top.destroy).pack(side="left", padx=4)
+        self._center_dialog(top)
+        top.grab_set()
+        top.wait_window()
 
     def tl_on(self):
         if self.tl is None:
             messagebox.showwarning("미연결", "먼저 오른쪽 위 '2400 연결'을 누르세요.")
+            return
+        if not self._tl_confirm_input():
             return
         self._tl_try("광원 B 켜기 실패", lambda: self._tl_show(
             self.tl.on(self.tl_led.get(), self._tl_amps(), self._led_ramp_s())))
@@ -3482,6 +3819,8 @@ class App(tk.Tk):
         except Exception as e:  # noqa: BLE001
             messagebox.showwarning("듀얼광 측정", str(e))
             return
+        if "B" in p and not self._tl_confirm(p["B"]["led"], p["B"]["amps"]):
+            return
         self.tl_store.data["settle_s"] = p["settle"]
         self.tl_store.save()
         self._run_worker(self._measure_steps, steps, p, what="광원 " + " → ".join(
@@ -3515,6 +3854,7 @@ class App(tk.Tk):
             if self.led is not None:
                 self._it_all_leds_off()     # 실시간 조절로 켜 둔 BioLED 정리
             if a:
+                self._a_ctx = (a["wl"], a["od"])
                 self.led.turn_on(a["ch"], a["pct"], p["ramp"], stop)
                 self.log(f"[광원 A] {a['wl']} · {a['od']} · {a['label']} ({a['pct']}%) 켬")
             if b:
@@ -3595,12 +3935,11 @@ class App(tk.Tk):
         # ---- 측정 방식 ----
         box, _ = self._section(upper, "측정 방식")
         self.it_mode_sel = tk.StringVar(
-            value=lu.get("mode") if lu.get("mode") in ("dark", "light") else "dark")
+            value=lu.get("mode") if lu.get("mode") in ("dark", "light", "dual") else "dark")
         row = self._row(box)
-        ttk.Radiobutton(row, text="다크만", value="dark",
-                        variable=self.it_mode_sel).pack(side="left", padx=(0, 16))
-        ttk.Radiobutton(row, text="광원 켜고 끄기 반복", value="light",
-                        variable=self.it_mode_sel).pack(side="left")
+        for text, val in (("다크만", "dark"), ("광원 켜고 끄기 반복", "light"), ("듀얼광", "dual")):
+            ttk.Radiobutton(row, text=text, value=val,
+                            variable=self.it_mode_sel).pack(side="left", padx=(0, 14))
         self.it_dark_only_var = tk.StringVar(value=str(lu.get("dark_only_s", 60) if lu.get("v") == 2 else 60))
         self.it_dark_s_var = tk.StringVar(value=str(lu.get("dark_s", itc.get("dark_s", 5.0))))
         self.it_light_s_var = tk.StringVar(value=str(lu.get("light_s", itc.get("light_s", 5.0))))
@@ -3632,22 +3971,26 @@ class App(tk.Tk):
                                         wraplength=wrap, justify="left")
         self.it_presets_lbl.pack(anchor="w")
 
+        dual_box = self._build_dual_box(box, lu.get("dual") if isinstance(lu.get("dual"), dict) else {}, wrap)
+
         # ---- 조건 ----
         box, _ = self._section(upper, "조건")
         self.it_bias_var = tk.StringVar(value=str(lu.get("bias", itc.get("bias_V", -1.0))))
         self.it_interval_var = tk.StringVar(value=str(lu.get("interval", 0.1)))
         row = self._row(box)
-        self._entry(row, "Bias", self.it_bias_var, 7, "V")
+        bias_ent = self._entry(row, "Bias", self.it_bias_var, 7, "V")
         self._entry(row, "측정 간격", self.it_interval_var, 7, "초")
         row = self._row(box)
         ttk.Label(row, text="Range I", style="Muted.TLabel").pack(side="left")
         ranges = [IT_RANGE_AUTO] + [RANGE_LABELS[r] for r in FIXED_RANGES_A]
         self.it_range_var = tk.StringVar(
             value=lu.get("range") if lu.get("range") in ranges else IT_RANGE_AUTO)
-        ttk.Combobox(row, textvariable=self.it_range_var, values=ranges, width=18,
-                     state="readonly").pack(side="left", padx=(5, 6))
-        reg(ttk.Button(row, text="OD별 설정...", style="Small.TButton", width=10,
-                       command=self.edit_od_ranges)).pack(side="left")
+        range_cb = ttk.Combobox(row, textvariable=self.it_range_var, values=ranges, width=18,
+                                state="readonly")
+        range_cb.pack(side="left", padx=(5, 6))
+        od_btn = reg(ttk.Button(row, text="OD별 설정...", style="Small.TButton", width=10,
+                                command=self.edit_od_ranges))
+        od_btn.pack(side="left")
 
         # ---- 시작 ----
         box, _ = self._section(bottom)
@@ -3669,18 +4012,28 @@ class App(tk.Tk):
             self.it_presets_lbl.config(text=txt)
 
         def on_mode(*_):
-            dark = self.it_mode_sel.get() == "dark"
-            light_box.pack_forget()
-            dark_box.pack_forget()
-            (dark_box if dark else light_box).pack(fill="x", pady=(2, 0))
-            self.it_start_btn.config(text="다크 I-T 측정 시작" if dark else "광원 I-T 측정 시작")
+            mode = self.it_mode_sel.get()
+            boxes = {"dark": dark_box, "light": light_box, "dual": dual_box}
+            for b in boxes.values():
+                b.pack_forget()
+            boxes[mode].pack(fill="x", pady=(2, 0))
+            # 듀얼광은 Bias를 여러 개 받고 Range를 고정값으로만 받으므로 변수를 따로 쓴다.
+            # 자동 Range는 A만 켜고 재서 B의 전류가 빠진다.
+            dual = mode == "dual"
+            bias_ent.config(textvariable=self.it_dual_bias_var if dual else self.it_bias_var)
+            range_cb.config(textvariable=self.it_dual_range_var if dual else self.it_range_var,
+                            values=ranges[1:] if dual else ranges)
+            od_btn.pack_forget()
+            if not dual:
+                od_btn.pack(side="left")
+            self.it_start_btn.config(text="다크 I-T 측정 시작" if mode == "dark" else "광원 I-T 측정 시작")
+            self._refresh_it_plan()
 
         self.it_mode_sel.trace_add("write", on_mode)
         self.it_wl_var.trace_add("write", refresh_presets)
         self.it_od_var.trace_add("write", refresh_presets)
         self.nb.bind("<<NotebookTabChanged>>", refresh_presets, add="+")
         refresh_presets()
-        on_mode()
         self._apply_it_od_range()
         self.it_mode_sel.trace_add("write", self._apply_it_od_range)
         self.it_od_var.trace_add("write", self._apply_it_od_range)
@@ -3701,6 +4054,10 @@ class App(tk.Tk):
         self.it_canvas = tk.Canvas(pf, width=int(560 * sc), height=int(400 * sc),
                                    background="white", highlightthickness=1,
                                    highlightbackground="#ccc")
+        # 측정 순서 미리보기 (측정 중에는 지금 시각 선이 함께 움직인다)
+        self.it_plan_cv = tk.Canvas(pf, height=1, background="white", highlightthickness=1,
+                                    highlightbackground="#ccc")
+        self.it_plan_cv.bind("<Configure>", lambda e: self._draw_it_plan())
         self.it_canvas.pack(fill="both", expand=True)
         self.it_canvas.bind("<Configure>", lambda e: self._redraw_it_plot())
         side = ttk.Frame(mid, padding=(10, 0, 0, 0))
@@ -3722,8 +4079,308 @@ class App(tk.Tk):
                        command=self._it_delete_selected)).pack(side="left", fill="x", expand=True)
         self.it_tree = self._make_check_list(
             side, 6, lambda: self.it_session.traces if self.it_session else [],
-            self._refresh_it_list)
+            self._refresh_it_list, label_w=222)     # '940 nm OD2 + 625 nm 27 mA 1V'가 보이는 폭
         self.it_tree.pack(fill="both", expand=True)
+
+        on_mode()
+        for v in (self.it_wl_var, self.it_od_var, self.it_dark_s_var, self.it_light_s_var,
+                  self.led_ramp_var, self.it_role_var, self.it_b_led_var, self.it_dual_bias_var,
+                  self.it_repeat_var, *self.it_times.values()):
+            v.trace_add("write", self._refresh_it_plan)
+        self.nb.bind("<<NotebookTabChanged>>", self._refresh_it_plan, add="+")
+
+    def _build_dual_box(self, parent, d, wrap):
+        """I-T 듀얼광: 고정광을 켜 둔 채 점멸광을 약한 세기부터 켜고 끈다."""
+        reg = self._register_busy_widget
+        f = ttk.Frame(parent)
+        self.it_role_var = tk.StringVar(value=d.get("role") if d.get("role") in ("A", "B") else "B")
+        row = self._row(f)
+        for text, val in (("B 고정 · A 점멸", "B"), ("A 고정 · B 점멸", "A")):
+            reg(ttk.Radiobutton(row, text=text, value=val, variable=self.it_role_var)).pack(
+                side="left", padx=(0, 14))
+        # 고른 세기. {"steady|A|940nm|OD2": [이름, ...]}, 고른 적이 없으면 모두 쓴다
+        self.it_sel = dict(d.get("sel") or {})
+        self.it_level_lbls = {}
+
+        def source(mark):
+            row = self._row(f, pady=(6, 1))
+            ttk.Label(row, text=mark, style="Accent.TLabel").pack(side="left", padx=(0, 6))
+            reg(ttk.Button(row, text="세기 고르기...", style="Small.TButton", width=-1,
+                           command=lambda: self._pick_levels(mark))).pack(side="right")
+            lbl = ttk.Label(f, foreground="#555", wraplength=wrap, justify="left")
+            lbl.pack(anchor="w")
+            self.it_level_lbls[mark] = lbl
+            return row
+        row = source("A")
+        reg(ttk.Combobox(row, textvariable=self.it_wl_var, state="readonly", width=9,
+                         values=[WL_DISPLAY[wl] for wl in WAVELENGTHS])).pack(side="left", padx=(0, 5))
+        od = reg(ttk.Combobox(row, textvariable=self.it_od_var, width=6, state="readonly"))
+        od.config(postcommand=lambda: od.config(values=self._od_list()))
+        od.pack(side="left")
+        row = source("B")
+        names = list(self.tl_store.data["leds"])
+        self.it_b_led_var = tk.StringVar(value=d.get("b_led") if d.get("b_led") in names else names[0])
+        for n in names:
+            reg(ttk.Radiobutton(row, text=f"{n} nm", value=n, variable=self.it_b_led_var)).pack(
+                side="left", padx=(0, 8))
+        t = d.get("times") or {}
+        self.it_times = {k: tk.StringVar(value=str(t.get(k, v))) for k, v in (
+            ("pre_s", 10), ("steady_s", 10), ("on_s", 5), ("off_s", 5), ("post_s", 10))}
+        row = self._row(f, pady=(9, 4))
+        self._entry(row, "처음 끔", self.it_times["pre_s"], 4, "초")
+        self._entry(row, "고정광만", self.it_times["steady_s"], 4, "초")
+        self._entry(row, "끝에 끔", self.it_times["post_s"], 4, "초")
+        row = self._row(f)
+        self._entry(row, "점멸 켬", self.it_times["on_s"], 4, "초")
+        self._entry(row, "끔", self.it_times["off_s"], 4, "초")
+        self._entry(row, "서서히 켜기", self.led_ramp_var, 4, "초")
+        self.it_repeat_var = tk.BooleanVar(value=bool(d.get("repeat", False)))
+        reg(ttk.Checkbutton(f, text="첫 조건을 마지막에 한 번 더 (소자 변화 확인)",
+                            variable=self.it_repeat_var)).pack(anchor="w")
+        self.it_dual_bias_var = tk.StringVar(value=str(d.get("bias", "-1, 1")))
+        fixed = [RANGE_LABELS[x] for x in FIXED_RANGES_A]
+        self.it_dual_range_var = tk.StringVar(
+            value=d.get("range") if d.get("range") in fixed else IT_DUAL_RANGE)
+        return f
+
+    # ---------- 듀얼광 I-T: 고른 세기와 순서 ----------
+    def _it_levels(self, mark):
+        """이 광원에서 고를 수 있는 세기를 약한 것부터: [(이름, 값 dict), ...]. 고정광에는 '끔'이 있다."""
+        if mark == "A":
+            wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
+            ps = sorted(self.led_presets.get(wl, {}).get(self.it_od_var.get(), []),
+                        key=lambda q: q["percent"])
+            out = [(f"{q['label']} ({q['percent']:g} %)",
+                    {"a": q["percent"], "a_label": q["label"],
+                     "name": f"{q['label']} ({q['percent']}%)"}) for q in ps]
+        else:
+            ps = sorted(self.tl_store.data.setdefault("station_presets", {}).get(
+                self.it_b_led_var.get(), []), key=lambda q: q["mA"])
+            out = [(f"{q['label']} ({q['mA']:g} mA)",
+                    {"b": q["mA"] / 1e3, "name": f"B {q['label']} ({q['mA']:g} mA)"}) for q in ps]
+        return ([("끔", {})] if mark == self.it_role_var.get() else []) + out
+
+    def _it_sel_key(self, mark):
+        role = "steady" if mark == self.it_role_var.get() else "blink"
+        return "|".join([role, mark] + ([self.it_wl_var.get(), self.it_od_var.get()] if mark == "A"
+                                        else [self.it_b_led_var.get()]))
+
+    def _it_chosen(self, mark):
+        levels = self._it_levels(mark)
+        names = self.it_sel.get(self._it_sel_key(mark))
+        return [x for x in levels if names is None or x[0] in names]
+
+    def _pick_levels(self, mark):
+        levels = self._it_levels(mark)
+        steady = mark == self.it_role_var.get()
+        if len(levels) <= steady:
+            messagebox.showinfo("세기 고르기", "등록된 세기 프리셋이 없습니다. I-V 탭의 광원 "
+                                f"{mark} 칸에서 '프리셋 추가'로 먼저 등록하세요.")
+            if not levels:
+                return
+        now = {x[0] for x in self._it_chosen(mark)}
+        top = tk.Toplevel(self)
+        top.title(f"광원 {mark} 세기 고르기")
+        top.transient(self)
+        top.resizable(False, False)
+        ttk.Label(top, text=f"광원 {mark} · " + ("고정광" if steady else "점멸광"),
+                  style="H2.TLabel").pack(padx=14, pady=(14, 2), anchor="w")
+        ttk.Label(top, style="Muted.TLabel", text=(
+            "고른 세기마다 한 번씩 측정합니다." if steady
+            else "한 번의 측정 안에서 약한 것부터 차례로 켭니다.")).pack(padx=14, pady=(0, 8), anchor="w")
+        picks = []
+        for name, _v in levels:
+            var = tk.BooleanVar(value=name in now)
+            ttk.Checkbutton(top, text=name, variable=var).pack(padx=18, pady=1, anchor="w")
+            picks.append((name, var))
+        row = ttk.Frame(top)
+        row.pack(padx=14, pady=(8, 0), anchor="w")
+        for text, val in (("모두 선택", True), ("모두 해제", False)):
+            ttk.Button(row, text=text, style="Small.TButton", width=-1,
+                       command=lambda val=val: [v.set(val) for _, v in picks]).pack(side="left", padx=(0, 4))
+
+        def ok():
+            self.it_sel[self._it_sel_key(mark)] = [n for n, v in picks if v.get()]
+            top.destroy()
+            self._refresh_it_plan()
+        btns = ttk.Frame(top)
+        btns.pack(padx=14, pady=12)
+        ttk.Button(btns, text="확인", style="Accent.TButton", command=ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="취소", command=top.destroy).pack(side="left", padx=4)
+        self._center_dialog(top)
+        top.grab_set()
+        top.wait_window()
+
+    def _it_dual_plan(self):
+        """화면의 듀얼광 설정을 검사해 측정 목록으로 바꾼다. 잘못되면 ValueError."""
+        steady = self.it_role_var.get()
+        blink = "A" if steady == "B" else "B"
+        names = {"pre_s": "처음 끔", "steady_s": "고정광만", "on_s": "점멸 켬", "off_s": "점멸 끔",
+                 "post_s": "끝에 끔"}
+        t = {}
+        for k, var in self.it_times.items():
+            try:
+                t[k] = float(var.get())
+            except ValueError:
+                raise ValueError(f"'{names[k]}' 칸에 숫자를 입력하세요.") from None
+            if not math.isfinite(t[k]) or t[k] <= 0:
+                raise ValueError(f"'{names[k]}' 시간은 0보다 커야 합니다.")
+        ramp = self._led_ramp_s()
+        if ramp >= min(t["on_s"], t["steady_s"]):
+            raise ValueError("서서히 켜는 시간은 점멸 켬 시간과 고정광만 켜는 시간보다 짧아야 합니다.")
+        try:
+            biases = list(dict.fromkeys(float(x) for x in re.split(
+                r"[,;\s]+", self.it_dual_bias_var.get().replace("−", "-").strip()) if x))
+        except ValueError:
+            biases = []
+        if not biases or not all(map(math.isfinite, biases)):
+            raise ValueError("Bias는 숫자로 입력하세요. 여러 개면 쉼표로 나눕니다 (예: -1, 1).")
+        fixed, lit = self._it_chosen(steady), [v for _, v in self._it_chosen(blink)]
+        if not lit:
+            raise ValueError(f"점멸광(광원 {blink})의 세기를 하나 이상 고르세요.")
+        if not fixed:
+            raise ValueError(f"고정광(광원 {steady})의 세기를 하나 이상 고르세요 ('끔'도 됩니다).")
+        wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
+        od, led = self.it_od_var.get().strip() or DEFAULT_OD, self.it_b_led_var.get()
+        runs = []
+        for bias in biases:
+            for _name, v in fixed:
+                v = {k: x for k, x in v.items() if k != "name"}
+                if steady == "B":
+                    right = f"{led} nm {v['b'] * 1e3:g} mA" if v else "B off"
+                    label = f"{PRETTY_LABEL[wl]} {od} + {right} {bias:g}V"
+                else:
+                    left = f"{PRETTY_LABEL[wl]} {od} {v['a_label']}" if v else "A off"
+                    label = f"{left} + {led} nm blink {bias:g}V"
+                runs.append({
+                    "bias": bias, "label": label, "steady_off": not v, "repeat": False,
+                    "timeline": dual_timeline(v, "steady" if v else "steady (off)", lit, t),
+                    "presets": [{"label": x["a_label"], "percent": x["a"]}
+                                for x in (lit if blink == "A" else [v] if v else [])],
+                    "b_amps": [x["b"] for x in (lit if blink == "B" else [v] if v else [])]})
+        if self.it_repeat_var.get():
+            runs.append({**runs[0], "label": runs[0]["label"] + " repeat", "repeat": True})
+        sec = sum(x.dur for x in runs[0]["timeline"])
+        return {"dual": True, "steady_light": steady, "wl": wl, "od": od, "b_led": led, "runs": runs,
+                "times": t, "ramp_s": ramp, "run_s": sec, "total_s": len(runs) * (sec + IT_RUN_EXTRA_S),
+                "a_used": any(x["presets"] for x in runs), "b_used": any(x["b_amps"] for x in runs)}
+
+    def _refresh_it_plan(self, *_):
+        """고른 세기, 측정 횟수와 예상 시간, 순서 막대를 다시 그린다."""
+        if not hasattr(self, "it_plan_cv") or self.busy:
+            return
+        mode, self._it_plan = self.it_mode_sel.get(), None
+        if mode == "dual":
+            for mark, lbl in self.it_level_lbls.items():
+                chosen = [n.rsplit(" (", 1)[0]
+                          for n, _ in self._it_chosen(mark)]
+                lbl.config(text=("고정: " if mark == self.it_role_var.get() else "점멸: ")
+                           + (", ".join(chosen) or "⚠ 고른 세기가 없습니다"))
+            try:
+                plan = self._it_dual_plan()
+                m = plan["total_s"] / 60
+                span = f"약 {m:.0f}분" if m >= 1.5 else f"약 {plan['total_s']:.0f}초"
+                self.it_start_btn.config(text=f"듀얼광 I-T {len(plan['runs'])}회 시작 ({span})")
+                show = next((x for x in plan["runs"] if not x["steady_off"]), plan["runs"][0])
+                self._it_plan = (show["timeline"], plan, (
+                    f"총 {len(plan['runs'])}회 · 1회 {plan['run_s']:g}초 · 전체 {span}   "
+                    f"아래 순서: {show['label']}"))
+            except ValueError as e:
+                self.it_start_btn.config(text="듀얼광 I-T 시작")
+                self._it_plan = (None, None, f"⚠ {e}")
+        elif mode == "light":
+            try:
+                on, off = float(self.it_light_s_var.get()), float(self.it_dark_s_var.get())
+                wl = WL_DISPLAY_TO_KEY.get(self.it_wl_var.get(), WAVELENGTHS[0])
+                lit = [v for n, v in self._it_levels("A") if v]
+                line = dual_timeline({}, "dark", lit, {
+                    "pre_s": 0, "steady_s": off, "on_s": on, "off_s": off, "post_s": 0})[1:-1]
+                if lit and on > 0 and off > 0:
+                    self._it_plan = (line, {"wl": wl, "steady_light": "B", "b_led": ""},
+                                     f"1회 {sum(x.dur for x in line):g}초")
+            except ValueError:
+                pass
+        if self._it_plan is None:
+            self.it_plan_cv.pack_forget()
+        else:
+            if not self.it_plan_cv.winfo_ismapped():
+                self.it_plan_cv.pack(fill="x", pady=(0, 4), before=self.it_canvas)
+            self._draw_it_plan()
+
+    # ---------- 조사 구간 막대 ----------
+    @staticmethod
+    def _plan_states(segs):
+        """타임라인을 event_states와 같은 꼴로 바꾼다."""
+        out, t = [], 0.0
+        for x in segs:
+            out.append((t, None if x.a is None else (x.a_label or f"{x.a:g} %"),
+                        None if x.b is None else f"{x.b * 1e3:g} mA", None))
+            t += x.dur
+        return out, t
+
+    def _draw_lanes(self, c, states, end, names, xf, y, em, font):
+        """광원마다 한 줄씩, 켜진 구간을 파장 색 막대로 그린다. 그 아래 y좌표를 준다."""
+        for col, mark in ((1, "A"), (2, "B")):
+            name = names.get(mark)
+            if not name:
+                continue
+            color, h = LIGHT_COLORS.get(name, "#666"), em * 1.35
+            c.create_text(xf(0) - em * 0.4, y + h / 2, anchor="e", font=font, fill=color,
+                          text=f"{mark} {name}")
+            c.create_line(xf(0), y + h, xf(end), y + h, fill="#ddd")
+            k = 0
+            while k < len(states):
+                text, j = states[k][col], k + 1
+                while j < len(states) and states[j][col] == text:
+                    j += 1              # 이어서 켜진 구간은 막대 하나로 합친다
+                if text is not None:
+                    x0, x1 = xf(states[k][0]), xf(states[j][0] if j < len(states) else end)
+                    if x1 > x0:
+                        c.create_rectangle(x0, y, x1, y + h, fill=color, outline="")
+                        for t in (text, text.split()[0]):       # 좁으면 숫자만 적는다
+                            item = c.create_text((x0 + x1) / 2, y + h / 2, text=t, fill="white", font=font)
+                            b = c.bbox(item)
+                            if b[2] - b[0] <= x1 - x0:
+                                break
+                            c.delete(item)
+                k = j
+            y += h + em * 0.45
+        return y
+
+    @staticmethod
+    def _lane_names(wl, led, states):
+        return {"A": wl if any(x[1] is not None for x in states) else "",
+                "B": f"{led} nm" if led and any(x[2] is not None for x in states) else ""}
+
+    def _draw_it_plan(self):
+        c, now = self.it_plan_cv, self._it_now
+        c.delete("all")
+        if now is None and not getattr(self, "_it_plan", None):
+            return
+        segs, meta, note = (now["segs"], now["p"], "") if now else self._it_plan
+        font = (self.theme.get("plot", ""), 8)
+        em = 8 * self.winfo_fpixels("1p")
+        w = c.winfo_width()
+        y = em * 0.5
+        if note:
+            c.create_text(em * 0.7, y + em * 0.6, text=note, anchor="w", font=font,
+                          fill="#c0392b" if note.startswith("⚠") else "#333")
+            y += em * 1.7
+        if segs and w > 50:
+            states, end = self._plan_states(segs)
+            x0, x1 = em * 7, w - em * 1.4
+            xf = lambda t: x0 + (x1 - x0) * min(t / end, 1.0)  # noqa: E731
+            names = self._lane_names(PRETTY_LABEL.get(meta.get("wl"), ""), meta.get("b_led", ""), states)
+            top = y
+            y = self._draw_lanes(c, states, end, names, xf, y, em, font)
+            for k in range(6):
+                c.create_text(xf(end * k / 5), y + em * 0.5, text=f"{end * k / 5:.4g}", font=font, fill="#666")
+            c.create_text(x0 - em * 0.4, y + em * 0.5, text="시간 (초)", anchor="e", font=font, fill="#666")
+            if now:
+                x = xf(time.time() - now["t0"])
+                c.create_line(x, top - 2, x, y, fill="#000", width=2)
+            y += em * 1.3
+        c.config(height=max(int(y), 1))
 
     # ---------- I-T 세션·목록 ----------
     def choose_it_dir(self):
@@ -3799,16 +4456,27 @@ class App(tk.Tk):
     def _redraw_it_plot(self):
         c = self.it_canvas
         c.delete("all")
+        if self._it_now is not None:
+            self._draw_it_plan()
         w, h = c.winfo_width(), c.winfo_height()
         if w <= 1 or h <= 1:
             w, h = int(c.cget("width")), int(c.cget("height"))
-        curves = []
+        curves, lanes = [], None        # lanes = (제목, 상태 목록, 끝 시각, 줄 이름)
         for k, t in enumerate(self.it_session.traces if self.it_session else []):
             if not t.get("hidden") and t["data"]:
+                states = event_states(t)
+                if any(x[1] is not None or x[2] is not None for x in states):
+                    lanes = (t["label"], states, t["data"][-1][0], self._lane_names(
+                        t["info"].get("wavelength", ""), t["info"].get("b_led_nm", ""), states))
                 curves.append((t["label"], IT_COLORS[k % len(IT_COLORS)], t["data"]))
         live = list(self._it_live or [])
         if live:
             curves.append(("측정 중", "#FF8000", live))
+        now = self._it_now
+        if live and now:        # 측정 중에는 지금까지의 구간과 현재 시각을 보인다
+            states, t_now = list(now["states"]), min(time.time() - now["t0"], now["total"])
+            lanes = ("측정 중", states, t_now, self._lane_names(
+                PRETTY_LABEL.get(now["p"].get("wl"), ""), now["p"].get("b_led", ""), states))
         if not curves:
             c.create_text(w // 2, h // 2, fill="gray", justify="center",
                           text="측정 중입니다. 데이터를 기다리고 있습니다." if self.busy
@@ -3842,13 +4510,34 @@ class App(tk.Tk):
         ml, mr, mb = int(em * 7), int(em * 1.4), int(em * 3.8)
         mt = self._draw_legend(c, [(label, color) for label, color, _ in curves],
                                ml, w - mr, em, (font, fs))
-        pw, ph = max(w - ml - mr, 10), max(h - mt - mb, 10)
+        pw = max(w - ml - mr, 10)
+        if lanes and any(lanes[3].values()):
+            if len(curves) > 1:
+                c.create_text(ml, mt + em * 0.4, anchor="w", font=(font, fs - 1), fill="#666",
+                              text=f"조사 구간: {lanes[0]}")
+                mt += int(em * 1.3)
+            lane_top = mt
+            mt = int(self._draw_lanes(c, lanes[1], lanes[2], lanes[3],
+                                      lambda t: ml + (min(max(t, t0), t1) - t0) / (t1 - t0) * pw,
+                                      mt, em, (font, fs - 1)) + em * 0.2)
+        ph = max(h - mt - mb, 10)
 
         def xy(t, y):
             if log:
                 y = math.log10(abs(y)) if y else lo
             y = min(max(y, lo), hi)
             return ml + (t - t0) / (t1 - t0) * pw, mt + (1 - (y - lo) / (hi - lo)) * ph
+
+        if lanes and any(lanes[3].values()):    # 점멸광이 켜진 구간만 옅게 칠한다
+            for k, (ts0, a, b, blink) in enumerate(lanes[1]):
+                if blink:
+                    ts1 = lanes[1][k + 1][0] if k + 1 < len(lanes[1]) else lanes[2]
+                    name = lanes[3][blink]
+                    c.create_rectangle(xy(max(ts0, t0), hi)[0], mt, xy(min(ts1, t1), hi)[0], mt + ph,
+                                       outline="", fill=_tint(LIGHT_COLORS.get(name, "#666")))
+            if live and now:
+                x = ml + (min(max(lanes[2], t0), t1) - t0) / (t1 - t0) * pw
+                c.create_line(x, lane_top, x, mt + ph, fill="#000", dash=(4, 3))
 
         for v, text in ticks:
             y = mt + (1 - (v - lo) / (hi - lo)) * ph
@@ -3878,6 +4567,9 @@ class App(tk.Tk):
     def _start_it(self):
         """입력값을 메인 스레드에서 읽고 검사한 뒤 측정 스레드를 시작한다."""
         if self.busy:
+            return
+        if self.it_mode_sel.get() == "dual":
+            self._start_it_dual()
             return
         dark_only = self.it_mode_sel.get() == "dark"
         try:
@@ -3933,6 +4625,45 @@ class App(tk.Tk):
         self._run_worker(self._measure_it, p, what="다크 I-T" if dark_only else "광원 I-T")
         self._redraw_it_plot()
 
+    def _start_it_dual(self):
+        try:
+            p = self._it_dual_plan()
+            try:
+                p["interval"] = float(self.it_interval_var.get())
+            except ValueError:
+                raise ValueError("측정 간격 칸에 숫자를 입력하세요.") from None
+            if not 0.01 <= p["interval"] <= 10:
+                raise ValueError("측정 간격은 0.01~10초여야 합니다.")
+            if self.smu is None:
+                raise ValueError("먼저 Keithley를 연결하세요.")
+            if self.led is None:
+                raise ValueError("먼저 BioLED를 연결하세요. 연결하지 않으면 꺼져 있는지 확인할 수 없습니다.")
+            if p["b_used"] and self.tl is None:
+                raise ValueError("먼저 오른쪽 위 '2400 연결'을 누르세요.")
+            amps = [x for run in p["runs"] for x in run["b_amps"]]
+            lim = min(self.tl_store.led(p["b_led"])["max_a"], ABS_MAX_A)
+            if amps and max(amps) > lim * (1 + 1e-9):
+                raise ValueError(f"{p['b_led']} nm 프리셋 {max(amps) * 1e3:g} mA가 상한 {lim * 1e3:g} mA를 넘습니다.")
+            p["range_A"] = next(x for x in FIXED_RANGES_A
+                                if RANGE_LABELS[x] == self.it_dual_range_var.get())
+            p["live"] = self.it_live_var.get()
+            p["chans"] = self._collect_smu_channels()
+            p["ms"] = self._collect_measure_settings()
+            p["ch"] = self._sweep_channel(p["chans"])
+            if p["ch"]["mode"] != 1:
+                raise ValueError("I-T 측정은 스윕 채널이 전압원이어야 합니다 (설정 탭 SMU 구성 확인).")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showwarning("듀얼광 I-T", str(e))
+            return
+        if amps and not self._tl_confirm(p["b_led"], max(amps)):
+            return
+        self._save_last_used_it()
+        if self.it_session is None and not self.start_it_session():
+            return
+        p["session"] = self.it_session
+        self._run_worker(self._measure_it_dual, p, what="듀얼광 I-T")
+        self._redraw_it_plot()
+
     def _save_last_used_it(self):
         self.presets_cfg["last_used_it"] = {
             "v": 2,
@@ -3941,6 +4672,10 @@ class App(tk.Tk):
             "dark_only_s": self.it_dark_only_var.get(), "dark_s": self.it_dark_s_var.get(),
             "light_s": self.it_light_s_var.get(), "log_scale": self.it_log_scale.get(),
             "live": self.it_live_var.get(),
+            "dual": {"role": self.it_role_var.get(), "sel": self.it_sel, "b_led": self.it_b_led_var.get(),
+                     "times": {k: v.get() for k, v in self.it_times.items()},
+                     "repeat": self.it_repeat_var.get(), "bias": self.it_dual_bias_var.get(),
+                     "range": self.it_dual_range_var.get()},
         }
         try:
             save_json(STATION_PRESETS_FILE, self.presets_cfg)
@@ -3965,6 +4700,8 @@ class App(tk.Tk):
         self._it_live = None
         try:
             self._it_all_leds_off()
+            if led_ch is not None:
+                self._a_ctx = (p["wl"], p["od"])
             range_A = p["range_A"]
             if range_A is None:
                 range_A = self._it_auto_range(p, led_ch, itc)
@@ -3974,10 +4711,11 @@ class App(tk.Tk):
             else:
                 timeline = [(None, "dark", p["dark_s"])]
                 for q in p["presets"]:
-                    timeline.append((q["percent"], f"{q['label']} ({q['percent']}%)", p["light_s"]))
+                    timeline.append((q["percent"], f"{q['label']} ({q['percent']}%)", p["light_s"],
+                                     None, q["label"]))
                     timeline.append((None, "dark", p["dark_s"]))
                 label = f"{PRETTY_LABEL[p['wl']]} {p['od']} {p['bias']:g}V"
-            total_s = sum(d for _, _, d in timeline)
+            total_s = sum(x[2] for x in timeline)
             self.log(f"[I-T] {label}: 총 {total_s:g}s, Range {format_range_i(range_A)}")
             dt = self._it_real_interval(p, range_A)
             # 구간별 광원 세기: 등록한 프리셋 이름과 %를 함께 남긴다
@@ -4095,51 +4833,120 @@ class App(tk.Tk):
         smu.trigger()
 
         t0 = time.time()
-        events, points, target = [], [], 0.0
+        segs, dual = [Seg(*x) for x in timeline], bool(p.get("dual"))
+        events, states, points, target = [], [], [], 0.0
         shown_dt = max(interval_s, real_dt or 0.0)
         step, nxt, last_poll = max(1, int(round(0.25 / shown_dt))), 1, 0.0
+        cur = {"A": None, "B": None}        # 듀얼광: 시작 전에 둘 다 끈 상태다
+        row, last_b = None, 0.0
         if live:
             self._it_live, self._it_live_total = points, total_s
-        for k, (level, name, dur) in enumerate(timeline, 1):
-            events.append((round(time.time() - t0, 3), name))   # 켜기 시작한 시각
-            if led_ch is not None:
-                if level is None:
-                    self.led.off(led_ch)
-                else:
-                    self.led.turn_on(led_ch, level, p["ramp_s"], self._abort_evt.is_set)
-            target += min(dur, 0.3) if smu.dry else dur
-            edge = t0 + target
-            while time.time() < edge:
-                if self._abort_evt.is_set():
+        if len(segs) > 1:
+            self._it_now = {"t0": t0, "total": total_s, "segs": segs, "states": states, "p": p}
+        self._bias_now = p["bias"]
+
+        def check_b():
+            """광원 B 전류를 되읽어 기록한다. 설정값과 다르면 이 측정을 버린다."""
+            _v, i, trip = self.tl.read()
+            if trip or not self.tl.matches(i, cur["B"]):
+                raise RuntimeError(f"측정 중 광원 B 전류가 달라졌습니다 (설정 {cur['B'] * 1e3:g} mA, "
+                                   f"실제 {abs(i) * 1e3:.3f} mA). 이 측정은 저장하지 않았습니다.")
+            row[6:8] = self._it_b_cells(p["b_led"], i)
+
+        try:
+            for k, seg in enumerate(segs, 1):
+                read_b = False
+                if not dual:
+                    now = round(time.time() - t0, 3)
+                    events.append((now, seg.name))      # 켜기 시작한 시각
+                    on = None if seg.a is None else (seg.a_label or seg.name)
+                    states.append((now, on, None, on and "A"))
                     if led_ch is not None:
-                        self.led.off(led_ch)
-                    smu.abort()
-                    raise MeasurementAborted()
-                now = time.time()
-                if now - last_poll >= 0.5:
-                    last_poll = now
-                    self.after(0, self._set_busy_ui, True,
-                               f"{self._busy_what}  {now - t0:.0f}/{total_s:.0f}s"
-                               + (f"  [{k}/{len(timeline)} {name}]" if len(timeline) > 1 else ""))
-                    # 광원 전환 시각이 밀리지 않도록 전환 1초 전부터는 조회하지 않는다
-                    if live and not smu.dry and edge - now > 1.0:
-                        for _ in range(3):
-                            if nxt > n:
-                                break
-                            q0 = time.time()
-                            val = smu.read_point(ch["iname"], nxt)
-                            if val is None or time.time() - q0 > 1.0:
-                                self.log("    실시간 표시를 중단합니다 (장비 응답 없음 또는 지연). "
-                                         "측정은 계속되며, 끝나면 그래프에 표시됩니다")
-                                live = False
-                                break
-                            if val == 0.0:      # 매뉴얼: 0 = 아직 재지 않은 점
-                                break
-                            points.append(((nxt - 1) * shown_dt, val))   # 표시용 어림 시각
-                            nxt += step
+                        if seg.a is None:
+                            self.led.off(led_ch)
+                        else:
+                            self.led.turn_on(led_ch, seg.a, p["ramp_s"], self._abort_evt.is_set)
+                else:
+                    # 달라진 광원만 바꾼다. 점멸광을 끌 때 고정광은 건드리지 않는다.
+                    # 둘 다 바뀌면 끄는 쪽부터 하고, 시각을 한 줄씩 따로 남긴다.
+                    want = {"A": seg.a, "B": seg.b}
+                    changed = sorted((c for c in want if want[c] != cur[c]),
+                                     key=lambda c: want[c] is not None)
+                    for c in changed or [None]:
+                        if c:
+                            cur[c] = want[c]
+                        now, a, b = round(time.time() - t0, 3), cur["A"], cur["B"]
+                        meas = row[6:8] if row and row[9] and b is not None and c != "B" else ["", ""]
+                        row = [now, seg.name, 0 if a is None else a, seg.a_label if a is not None else "",
+                               p["b_led"] if b is not None else "", round(b * 1e3, 4) if b is not None else "",
+                               *meas, int(a is not None), int(b is not None)]
+                        events.append(row)
+                        states.append(event_states({"events": [row], "info": {
+                            "steady_light": p["steady_light"]}})[0])
+                        if c == "A" and a is None:
+                            self.led.off(led_ch)
+                        elif c == "A":
+                            self.led.turn_on(led_ch, a, p["ramp_s"], self._abort_evt.is_set)
+                        elif c == "B" and b is None:
+                            self.tl.off()
+                        elif c == "B":
+                            vi = self.tl.on(p["b_led"], b, p["ramp_s"], self._abort_evt.is_set)
+                            if vi:
+                                row[6:8] = self._it_b_cells(p["b_led"], vi[1])
+                                read_b, last_b = True, time.time()
+                        if self._abort_evt.is_set():
+                            raise MeasurementAborted()
+                target += min(seg.dur, 0.3) if smu.dry else seg.dur
+                edge = t0 + target
+                while time.time() < edge:
+                    if self._abort_evt.is_set():
+                        raise MeasurementAborted()
+                    now = time.time()
+                    if now - last_poll >= 0.5:
+                        last_poll = now
+                        self.after(0, self._set_busy_ui, True,
+                                   f"{self._busy_what}  {now - t0:.0f}/{total_s:.0f}s"
+                                   + (f"  [{k}/{len(segs)} {seg.name}]" if len(segs) > 1 else ""))
+                        # 광원 전환 시각이 밀리지 않도록 전환 1초 전부터는 조회하지 않는다
+                        if cur["B"] is not None and edge - now > 1.0 and now - last_b >= IT_B_READ_S:
+                            check_b()
+                            read_b, last_b = True, time.time()
+                        if live and not smu.dry and edge - time.time() > 1.0:
+                            for _ in range(3):
+                                if nxt > n:
+                                    break
+                                q0 = time.time()
+                                val = smu.read_point(ch["iname"], nxt)
+                                if val is None or time.time() - q0 > 1.0:
+                                    self.log("    실시간 표시를 중단합니다 (장비 응답 없음 또는 지연). "
+                                             "측정은 계속되며, 끝나면 그래프에 표시됩니다")
+                                    live = False
+                                    break
+                                if val == 0.0:      # 매뉴얼: 0 = 아직 재지 않은 점
+                                    break
+                                points.append(((nxt - 1) * shown_dt, val))   # 표시용 어림 시각
+                                nxt += step
                         self.after(0, self._redraw_it_plot)
-                time.sleep(max(0.0, min(0.05, edge - time.time())))
-        if led_ch is not None:
+                    time.sleep(max(0.0, min(0.05, edge - time.time())))
+                # 곧 끌 광원 B를 이 구간에서 한 번도 확인하지 못했으면 끄기 직전에 확인한다
+                if cur["B"] is not None and not read_b and (k == len(segs) or segs[k].b is None):
+                    check_b()
+        except Exception:
+            # 중단이든 오류든 광원을 먼저 끄고 장비를 세운다. 실패 안내는 호출한 쪽이 한다.
+            for off in ([lambda: self.led.off(led_ch)] if led_ch is not None else []) + (
+                    [self.tl.off] if dual and self.tl is not None else []):
+                try:
+                    off()
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"⚠ 광원 끄기 실패: {e}")
+            try:
+                smu.abort()
+            except Exception as e:  # noqa: BLE001 — 처음 오류를 가리지 않는다
+                self.log(f"⚠ 4200 측정 중단 명령 실패: {e}")
+            raise
+        finally:
+            self._it_now = self._bias_now = None
+        if led_ch is not None and not dual:
             self.led.off(led_ch)
 
         ok = smu.wait_done(
@@ -4174,6 +4981,73 @@ class App(tk.Tk):
         if all(v == 0.0 for v, _ in cur):
             self.log("    ⚠ 전류가 전부 정확히 0입니다. 배선과 설정 탭 SMU 구성의 채널 배정을 확인하세요")
         return [(t[k], cur[k][0], cur[k][1]) for k in range(len(cur))], events, source
+
+    def _b_uw(self, led, amps):
+        """교정표로 구한 구멍 값(uW). 교정이 없거나 범위 밖이면 None."""
+        try:
+            return self.tl_store.power_for(led, amps)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _it_b_cells(self, led, amps):
+        uw = self._b_uw(led, amps)
+        return [round(abs(amps) * 1e3, 4), "" if uw is None else round(uw, 4)]
+
+    def _measure_it_dual(self, p):
+        """고른 조건을 차례로 잰다. 하나가 끝날 때마다 바로 저장한다."""
+        led_ch = self.led_settings["channels"][p["wl"]]["channel"] if p["a_used"] else None
+        off = ({"ch": led_ch} if p["a_used"] else None, {"led": p["b_led"]} if p["b_used"] else None)
+        cal, runs, saved = self.tl_store.data["calibration"].get(p["b_led"]) or {}, p["runs"], 0
+        self._a_ctx = (p["wl"], p["od"])
+        try:
+            for k, run in enumerate(runs, 1):
+                if self._abort_evt.is_set():    # 중단했거나 광원을 못 끈 경우 다시 켜지 않는다
+                    raise MeasurementAborted()
+                self._busy_what = f"듀얼광 I-T {k}/{len(runs)}회"
+                q, line = {**p, "bias": run["bias"]}, run["timeline"]
+                total_s = sum(x.dur for x in line)
+                self.log(f"[I-T {k}/{len(runs)}] {run['label']}: 총 {total_s:g}s, "
+                         f"Range {format_range_i(p['range_A'])}")
+                self._it_live = None
+                try:
+                    self._it_all_leds_off()
+                    if self.tl is not None:
+                        self.tl.off()
+                    dt = self._it_real_interval(q, p["range_A"])
+                    data, events, source = self._it_acquire(
+                        q, total_s, p["interval"], p["range_A"], line, led_ch, p["live"], real_dt=dt)
+                finally:
+                    self._it_live = None
+                    self._lights_off(*off)
+                    self.after(0, self._redraw_it_plot)
+                if not data:
+                    if self.smu.dry:
+                        self.log("[I-T] Dry-run: 순서만 확인했으며 저장할 데이터는 없습니다")
+                        continue
+                    raise RuntimeError("장비에서 받은 전류 데이터가 없습니다. 저장하지 않았습니다.")
+                if len(data) > 1:
+                    self._it_dt[self._it_dt_key(q, p["range_A"])] = (
+                        (data[-1][0] - data[0][0]) / (len(data) - 1))
+                    data = [d for d in data if d[0] - data[0][0] <= total_s + dt / 2]
+                levels = [x * 1e3 for x in run["b_amps"]]
+                rec = p["session"].add_trace(run["label"], p["range_A"], data, events, {
+                    "bias_V": run["bias"], "requested_s": total_s, "interval_s": p["interval"],
+                    "time_source": source, "mode": "dual", "wavelength": PRETTY_LABEL[p["wl"]],
+                    "od": p["od"], "presets": run["presets"], "ramp_s": p["ramp_s"],
+                    "steady_light": p["steady_light"], "steady_off": run["steady_off"],
+                    "b_led_nm": p["b_led"], "b_set_mA": [round(x, 4) for x in levels] or [0],
+                    "b_hole_uW": [self._b_uw(p["b_led"], x) for x in run["b_amps"]] or [0],
+                    "b_calibration_date": cal.get("date", ""), "timing_s": p["times"],
+                    "repeat_of_first": run["repeat"]})
+                saved += 1
+                self.log(f"[I-T {k}/{len(runs)}] 완료: {len(data)}점, {data[-1][0]:.1f}s -> {rec['csv_path']}")
+                self.after(0, self._refresh_it_list)
+        except Exception as e:
+            if len(runs) > 1:
+                self.log(f"[I-T] 이어서 재기를 멈췄습니다. 끝난 {saved}회는 저장되어 있습니다")
+            if not isinstance(e, MeasurementAborted):
+                self.after(0, lambda m=str(e): messagebox.showerror("듀얼광 I-T", m))
+            raise
 
     def _it_time_axis(self, ch, n, elapsed):
         """장비 시간 기록을 읽는다. 이름 형식이 실기 미확인이라 두 형식을 차례로
@@ -4218,6 +5092,7 @@ class App(tk.Tk):
         self.destroy()
 
     def destroy(self):
+        self._abort_evt.set()       # 측정 스레드가 광원을 다시 켜지 않게 한다
         try:
             if getattr(self, "_drain_after_id", None):
                 self.after_cancel(self._drain_after_id)

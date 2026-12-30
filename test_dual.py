@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """장비 없이 듀얼광 흐름을 시험한다 (dry-run + 모의 2400).
-저장소 폴더에서 실행: py -3-32 test_dual.py
+저장소 폴더에서 32비트 Python으로 실행: python test_dual.py
 설정과 세션을 건드리지 않도록 임시 폴더에 복사해서 돌린다. 화면이 잠깐 뜬다."""
 import glob, os, shutil, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,5 +56,90 @@ def bad(c):
     w(c)
 fail=[False]; sim.write=bad
 q.tl_led.set('625'); q._tl_led_changed(); q.start_dual(['B','AB']); q.after(500,lambda:fail.__setitem__(0,True)); m=len(q.session.traces); pump(lambda:q.busy); time.sleep(.1);q.update(); print(msgs[-1]); print('A off',not lit)
-fail[0]=False
-q.tl_on(); q.destroy(); assert not sim.out and sim.log[-1]=='CLOSE'; print('ALL OK',[m for m in msgs if m[0]=='showerror'])
+fail[0]=False; sim.write=w
+
+# ---------------- I-T 듀얼광: 4200만 가짜로 바꾸고 실제 측정 경로를 그대로 탄다
+import csv, json
+class FakeSMU:
+    dry=False; aborted=0
+    def __getattr__(s,n): return lambda *a,**k: None
+    def setup_measure_it(s,d,dt,n,names): s.n,s.dt=n,dt
+    def trigger(s): s.t0=time.time()
+    def read_point(s,name,k): return 1e-9
+    def wait_done(s,**k): return True
+    def abort(s): s.aborted+=1
+    def fetch_with_status(s,name): return [(1e-9*(k+1),'N') for k in range(s.n)]
+    def fetch(s,name): e=time.time()-s.t0; return [e*k/(s.n-1) for k in range(s.n)]
+real=q.smu; smu=q.smu=FakeSMU()
+hist=[]; o_on,o_off=led.turn_on,led.off
+def rec(): hist.append(('A' in lit, sim.out and round(abs(sim.lev),4)))
+led.turn_on=lambda *a:(o_on(*a),rec()); led.off=lambda ch:(o_off(ch),rec())
+def simw(c): w(c); (c.startswith(':OUTP') or c.startswith(':SOUR:CURR:LEV')) and rec()
+sim.write=simw
+q.led_presets['940nm']['OD2']=[{'label':'2 uW','percent':14.9},{'label':'1 uW','percent':9.0},{'label':'5 uW','percent':25.0}]
+q.tl_store.data['station_presets']['625']=[{'label':'2 uW','mA':27},{'label':'0.4 uW','mA':6}]
+q.nb.select(q._it_tab); q.it_mode_sel.set('dual'); q.it_od_var.set('OD2'); q.led_ramp_var.set('0.02')
+for k,v in dict(pre_s=.2,steady_s=.3,on_s=.2,off_s=.2,post_s=.2).items(): q.it_times[k].set(str(v))
+q.it_interval_var.set('0.05'); q.it_dual_bias_var.set('−1, +1'); q.it_repeat_var.set(True)
+q.it_sel[q._it_sel_key('A')]=['1 uW (9 %)','2 uW (14.9 %)']; q._refresh_it_plan(); q.update()
+print(q.it_start_btn['text']); assert '7회' in q.it_start_btn['text']      # (끔, 6, 27) x 2 + 1
+assert q.it_dual_range_var.get()=='10uA'
+strip=[]; o_txt=q._light_texts
+def spy(): r=o_txt(); strip.append(tuple(v[0] for v in r.values())); return r
+q._light_texts=spy
+def run(): hist.clear(); q._start_it(); assert q.busy,msgs[-1]; pump(lambda:q.busy,60); assert not sim.out and not lit
+run(); tr=q.it_session.traces; print([x['label'] for x in tr])
+assert [x['label'] for x in tr]==['940 nm OD2 + B off -1V','940 nm OD2 + 625 nm 6 mA -1V','940 nm OD2 + 625 nm 27 mA -1V',
+  '940 nm OD2 + B off 1V','940 nm OD2 + 625 nm 6 mA 1V','940 nm OD2 + 625 nm 27 mA 1V','940 nm OD2 + B off -1V repeat']
+ev=tr[2]['events']; print(*ev,sep='\n')
+assert [e[1] for e in ev]==['dark','steady','1 uW (9.0%)','steady','2 uW (14.9%)','steady','dark']
+assert [(e[2],e[3],e[8],e[9]) for e in ev]==[(0,'',0,0),(0,'',0,1),(9.0,'1 uW',1,1),(0,'',0,1),(14.9,'2 uW',1,1),(0,'',0,1),(0,'',0,0)]
+assert all(e[5]==27 and abs(e[6]-27)<.01 for e in ev[1:6]) and [e[4] for e in ev]==['']+['625']*5+['']
+assert any('동시' in ' '.join(x) and '눈에 안 보임' in x[0] and '27 mA' in x[1] and 'Bias +1 V' in x for x in strip), strip[:5]
+# 점멸하는 동안 고정광이 꺼지지 않는다: 27 mA 측정 하나만 따로 재서 확인
+q.it_dual_bias_var.set('1'); q.it_repeat_var.set(False); q.it_sel[q._it_sel_key('B')]=['2 uW (27 mA)']; run()
+on=[k for k,h in enumerate(hist) if h[1]==.027]; mid=hist[on[0]:on[-1]+1]; assert all(h[1]==.027 for h in mid) and [h[0] for h in mid if h[0]] , hist
+with open(tr[-1]['events_path']) as f: rows=list(csv.reader(f))
+assert rows[0]==D.IT_EVENT_HEAD and rows[0][:4]==['Elapsed (s)','Segment','LED (%)','Preset'] and len(rows[3])==10
+# A 고정 · B 점멸: 점멸할 때 A의 off가 불리지 않는다
+q.it_role_var.set('A'); q.it_sel[q._it_sel_key('A')]=['2 uW (14.9 %)']; run(); r=tr[-1]; print(r['label']); print(*r['events'],sep='\n')
+on=[k for k,h in enumerate(hist) if h[0]]; assert all(h[0] for h in hist[on[0]:on[-1]+1]) and any(h[1] for h in hist)
+assert [e[8:] for e in r['events']]==[[0,0],[1,0],[1,1],[1,0],[1,1],[1,0],[0,0]] and r['events'][2][2:4]==[14.9,'2 uW']
+q.it_role_var.set('B')
+# 교정: 배경을 뺀 구멍 값, uW 프리셋, 재교정 때 다시 계산
+q.tl_led.set('625'); q._tl_led_changed(); q.save_tl_calibration('625',[(5,None,.5),(50,90,5.0)],0,.1,'시험')
+q._ask_focused=lambda *a,**k:'2.65'; q.tl_add_uw_preset(); pr=q._tl_presets()[-1]; print(pr); assert abs(pr['mA']-27.5)<1e-6
+assert q.save_tl_calibration('625',[(5,None,.4),(50,90,9.4)],0,0,'다시') and abs(pr['mA']-16.25)<1e-6
+q._ask_focused=lambda *a,**k:'99'; n=len(q._tl_presets()); q.tl_add_uw_preset(); assert len(q._tl_presets())==n and '범위' in msgs[-1][2]
+q.it_sel[q._it_sel_key('B')]=['2 uW (27 mA)']; run(); assert abs(tr[-1]['events'][1][7]-4.8)<.01
+x=q.it_session.export_excel(TMP,'S'); import openpyxl; wb=openpyxl.load_workbook(x); S=[[c.value for c in r] for r in wb['Summary']]
+print(S[0],S[-1],sep='\n'); assert S[0][:10]==["Sheet","Label","Range I","Bias (V)","Interval (s)","Time source","Wavelength","OD","Presets","LED ramp (s)"]
+assert S[-1][10:14]==['dual','B','625','27'] and [c.value for c in wb['IT1'][1]][:8]==['Time (s)','Current (A)','Status',None]+D.IT_EVENT_HEAD[:4]
+j=json.load(open(q.it_session.dir+'/session.json',encoding='utf-8')); assert j['traces'][-1]['b_set_mA']==[27] and j['traces'][-1]['steady_light']=='B'
+# 중단: 끝난 측정은 남고 둘 다 꺼진다
+q.it_sel[q._it_sel_key('B')]=['0.4 uW (6 mA)','2 uW (27 mA)']; n=len(tr); q.after(2200,q._abort_evt.set); run(); print('중단 후',len(tr)-n); assert len(tr)-n==1 and smu.aborted
+# 측정 중 B 전류가 달라짐: 저장하지 않고 나머지도 멈춤
+n=len(tr); o_read=q.tl.read
+cnt=[0]
+def drift(): cnt[0]+=1; v,i,t=o_read(); return (v,i*(.9 if cnt[0]>1 else 1),t)
+q.tl.read=drift; run(); print(msgs[-1]); assert len(tr)==n and '달라졌' in msgs[-1][2]
+q.tl.read=o_read
+# 측정 중 오류, 2400 끄기 실패
+def boomf(*a): raise RuntimeError('fetch fail')
+smu.fetch_with_status=boomf; run(); assert len(tr)==n; del smu.fetch_with_status
+fail[0]=True; sim.write=bad; hist.clear(); q._start_it(); pump(lambda:q.busy,60); print(msgs[-2:]); assert not lit and len(tr)<=n+1 and any('끄지 못' in m[1] for m in msgs[-3:])
+fail[0]=False; sim.write=w; q.tl.off()
+# 켜 본 범위를 넘으면 확인을 받고, 거절하면 켜지 않는다
+yes=D.messagebox.askyesno; D.messagebox.askyesno=lambda *a,**k:(msgs.append(('askyesno',)+a[:2]),False)[1]
+q.tl_ma.set('150'); q.tl_on(); assert not sim.out and '150 mA' in msgs[-1][2]
+q._tl_presets().append({'label':'big','mA':150}); q.it_sel[q._it_sel_key('B')]=['big (150 mA)']; q._start_it(); assert not q.busy
+D.messagebox.askyesno=yes; q.tl_single_var.set(True); q._set_tl_wiring(); assert q.tl_store.led('530')['polarity']==1
+D.messagebox.askyesno=None; q.tl_on(); assert sim.out; q.tl_off_clicked(); D.messagebox.askyesno=yes
+q.tl_single_var.set(False); q._set_tl_wiring(); assert q.tl_store.led('530')['polarity']==-1
+# Dark 전에 켜 둔 BioLED를 끈다
+q.nb.select(q._run_tab); q.smu=real; q.live_pct_var.set(20); q.live_on(); assert led.lit; seen.clear(); q._run_worker(q._measure_dark,'same',what='d'); pump(lambda:q.busy); assert seen==[(False,False,0.0)],seen
+# 측정 중에 창을 닫아도 둘 다 꺼진다
+led.turn_on,led.off=o1,o2; q.tl_ma.set('50')
+q.smu=smu; q.it_sel[q._it_sel_key('B')]=['2 uW (27 mA)']; q._start_it(); q.after(900,q.quit); q.mainloop(); assert sim.out
+q.destroy(); time.sleep(.5); assert not sim.out and not led.lit and sim.log[-1]=='CLOSE'
+print('ALL OK')
