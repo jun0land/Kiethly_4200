@@ -100,21 +100,16 @@ assert any('동시' in ' '.join(x) and '눈에 안 보임' in x[0] and '27 mA' i
 q.it_dual_bias_var.set('1'); q.it_repeat_var.set(False); q.it_sel[q._it_sel_key('B')]=['2 uW (27 mA)']; run()
 on=[k for k,h in enumerate(hist) if h[1]==.027]; mid=hist[on[0]:on[-1]+1]; assert all(h[1]==.027 for h in mid) and [h[0] for h in mid if h[0]] , hist
 with open(tr[-1]['events_path']) as f: rows=list(csv.reader(f))
-assert rows[0]==D.IT_EVENT_HEAD and rows[0][:4]==['Elapsed (s)','Segment','LED (%)','Preset'] and len(rows[3])==10
+assert rows[0]==D.IT_EVENT_HEAD and rows[0][:4]==['Elapsed (s)','Segment','LED (%)','Preset'] and len(rows[3])==11 and rows[0][10]=='B preset' and rows[2][10]=='2 uW' and rows[2][7]==''
 # A 고정 · B 점멸: 점멸할 때 A의 off가 불리지 않는다
 q.it_role_var.set('A'); q.it_sel[q._it_sel_key('A')]=['2 uW (14.9 %)']; run(); r=tr[-1]; print(r['label']); print(*r['events'],sep='\n')
 on=[k for k,h in enumerate(hist) if h[0]]; assert all(h[0] for h in hist[on[0]:on[-1]+1]) and any(h[1] for h in hist)
-assert [e[8:] for e in r['events']]==[[0,0],[1,0],[1,1],[1,0],[1,1],[1,0],[0,0]] and r['events'][2][2:4]==[14.9,'2 uW']
+assert [e[8:10] for e in r['events']]==[[0,0],[1,0],[1,1],[1,0],[1,1],[1,0],[0,0]] and r['events'][2][2:4]==[14.9,'2 uW']
 q.it_role_var.set('B')
-# 교정: 배경을 뺀 구멍 값, uW 프리셋, 재교정 때 다시 계산
-q.tl_led.set('625'); q._tl_led_changed(); q.save_tl_calibration('625',[(5,None,.5),(50,90,5.0)],0,.1,'시험')
-q._ask_focused=lambda *a,**k:'2.65'; q.tl_add_uw_preset(); pr=q._tl_presets()[-1]; print(pr); assert abs(pr['mA']-27.5)<1e-6
-assert q.save_tl_calibration('625',[(5,None,.4),(50,90,9.4)],0,0,'다시') and abs(pr['mA']-16.25)<1e-6
-q._ask_focused=lambda *a,**k:'99'; n=len(q._tl_presets()); q.tl_add_uw_preset(); assert len(q._tl_presets())==n and '범위' in msgs[-1][2]
-q.it_sel[q._it_sel_key('B')]=['2 uW (27 mA)']; run(); assert abs(tr[-1]['events'][1][7]-4.8)<.01
+q.it_sel[q._it_sel_key('B')]=['2 uW (27 mA)']; run()
 x=q.it_session.export_excel(TMP,'S'); import openpyxl; wb=openpyxl.load_workbook(x); S=[[c.value for c in r] for r in wb['Summary']]
 print(S[0],S[-1],sep='\n'); assert S[0][:10]==["Sheet","Label","Range I","Bias (V)","Interval (s)","Time source","Wavelength","OD","Presets","LED ramp (s)"]
-assert S[-1][10:14]==['dual','B','625','27'] and [c.value for c in wb['IT1'][1]][:8]==['Time (s)','Current (A)','Status',None]+D.IT_EVENT_HEAD[:4]
+assert S[-1][10:17]==['dual','B','625','27',None,None,'2 uW'] and [c.value for c in wb['IT1'][1]][:8]==['Time (s)','Current (A)','Status',None]+D.IT_EVENT_HEAD[:4]
 j=json.load(open(q.it_session.dir+'/session.json',encoding='utf-8')); assert j['traces'][-1]['b_set_mA']==[27] and j['traces'][-1]['steady_light']=='B'
 # 중단: 끝난 측정은 남고 둘 다 꺼진다
 q.it_sel[q._it_sel_key('B')]=['0.4 uW (6 mA)','2 uW (27 mA)']; n=len(tr); q.after(2200,q._abort_evt.set); run(); print('중단 후',len(tr)-n); assert len(tr)-n==1 and smu.aborted
@@ -129,10 +124,34 @@ def boomf(*a): raise RuntimeError('fetch fail')
 smu.fetch_with_status=boomf; run(); assert len(tr)==n; del smu.fetch_with_status
 fail[0]=True; sim.write=bad; hist.clear(); q._start_it(); pump(lambda:q.busy,60); print(msgs[-2:]); assert not lit and len(tr)<=n+1 and any('끄지 못' in m[1] for m in msgs[-3:])
 fail[0]=False; sim.write=w; q.tl.off()
-# 켜 본 범위를 넘으면 확인을 받고, 거절하면 켜지 않는다
-yes=D.messagebox.askyesno; D.messagebox.askyesno=lambda *a,**k:(msgs.append(('askyesno',)+a[:2]),False)[1]
-q.tl_ma.set('150'); q.tl_on(); assert not sim.out and '150 mA' in msgs[-1][2]
-q._tl_presets().append({'label':'big','mA':150}); q.it_sel[q._it_sel_key('B')]=['big (150 mA)']; q._start_it(); assert not q.busy
+# 큰 전류도 묻지 않고 켠다. 4 V를 넘을 때만 묻고, 거절하면 켜지 않는다
+yes=D.messagebox.askyesno; ans=[False]; D.messagebox.askyesno=lambda t='',m='',**k:(msgs.append(('askyesno',t,m)),ans[0])[1]
+n0=len(msgs); q.tl_ma.set('150'); q.tl_on(); assert sim.out and len(msgs)==n0
+q.tl_ma.set('600'); q._tl_ma_changed(); assert not sim.out and '4 V' in msgs[-1][2] and len(msgs)==n0+1
+q._tl_presets().append({'label':'big','mA':600}); q.it_sel[q._it_sel_key('B')]=['0.4 uW (6 mA)','big (600 mA)']; n=len(tr); q.smu=smu
+run(); assert len(tr)==n+1 and '4 V' in ' '.join(m[2] for m in msgs[-2:])      # 거절: 앞 조건만 저장
+ans[0]=True; q._abort_evt.clear(); n=len(tr); run(); assert len(tr)==n+2 and tr[-1]['events'][1][6]==600 and '625' in q._tl_over, msgs[-3:]
+n1=len(msgs); q.tl_on(); q.update(); assert sim.out and sim.prot==10 and len(msgs)==n1 and '초과' in q._light_texts()['B'][0]; print(q._light_texts()['B'][0])
+q.tl_ma.set('20'); q._tl_ma_changed(); assert '초과' not in q._light_texts()['B'][0]; q.tl_off_clicked()
+# I-V: 측정 중에 묻고, 허용하면 그 단계를 다시 잰다
+q._tl_over.clear(); q.smu=real; q.nb.select(q._run_tab); q.tl_ma.set('600'); m=len(q.session.traces); q.start_dual(['B']); pump(lambda:q.busy); assert len(q.session.traces)==m+1 and not sim.out
+q._tl_over.clear(); ans[0]=False; q.start_dual(['B']); pump(lambda:q.busy); assert len(q.session.traces)==m+1 and not sim.out; q.tl_ma.set('20')
+# 값만 수정: 이름과 I-T에서 고른 세기를 유지하고, 많이 달라지면 묻는다
+q.wl_var.set(D.WL_DISPLAY['940nm']); q.od_var.set('OD2'); P=q.led_presets['940nm']['OD2']; k=[x['label'] for x in P].index('2 uW'); q.pct_combo.current(k); q._on_preset_selected()
+ka=[x for x in q.it_sel if '|A|' in x and x.endswith('OD2')]; assert any('2 uW (14.9 %)' in q.it_sel[x] for x in ka)
+q.live_pct_var.set(15.6); n1=len(msgs); q.update_led_preset(); assert P[k]=={'label':'2 uW','percent':15.6} and q.pct_combo.get()=='2 uW (15.6 %)' and len(msgs)==n1
+assert any('2 uW (15.6 %)' in q.it_sel[x] for x in ka) and not any('2 uW (14.9 %)' in q.it_sel[x] for x in ka)
+q.live_pct_var.set(60); ans[0]=False; q.update_led_preset(); assert P[k]['percent']==15.6 and '15.6 %' in msgs[-1][2]; ans[0]=True
+q.tl_led.set('625'); q._tl_led_changed(); T=q._tl_presets(); k=[x['label'] for x in T].index('2 uW'); q.tl_combo.current(k); q._tl_preset_picked(); q.it_sel['steady|B|625']=['2 uW (27 mA)']
+q.tl_ma.set('28.4'); q._tl_ma_changed(); assert '바꾸는 중' in q.tl_combo.get() and q.tl_combo.current()<0; q.tl_ma.set('29'); q._tl_ma_changed(); q.tl_update_preset()
+assert T[k]=={'label':'2 uW','mA':29.0} and q.tl_combo.current()==k and q.it_sel['steady|B|625']==['2 uW (29 mA)']
+assert json.load(open(D.LED2400_CONFIG_FILE,encoding='utf-8'))['station_presets']['625'][k]['mA']==29.0
+q._ask_focused=lambda *a,**kw:'2.1 uW'; q.tl_rename_preset(); assert T[k]=={'label':'2.1 uW','mA':29.0}; q._ask_focused=lambda *a,**kw:'2 uW'; q.tl_rename_preset()
+q.tl_ma.set('27'); q._tl_ma_changed(); q.tl_update_preset(); assert q.it_sel['steady|B|625']==['2 uW (27 mA)']; q.tl_ma.set('20')
+# 범례는 두 줄까지만
+h=[]; o=q._draw_legend; q._draw_legend=lambda *a,**k:(h.append(o(*a,**k)),h[-1])[1]; q.nb.select(q._it_tab); q.update(); q._redraw_it_plot(); em=q.winfo_fpixels('1p')
+print('범례 높이',h[-1],'곡선',len(tr)); assert h[-1]<=11*em*(2.2+1.6)+1 and len(tr)>12
+assert any('생략' in q.it_canvas.itemcget(i,'text') for i in q.it_canvas.find_all() if q.it_canvas.type(i)=='text')
 D.messagebox.askyesno=yes; q.tl_single_var.set(True); q._set_tl_wiring(); assert q.tl_store.led('530')['polarity']==1
 D.messagebox.askyesno=None; q.tl_on(); assert sim.out; q.tl_off_clicked(); D.messagebox.askyesno=yes
 q.tl_single_var.set(False); q._set_tl_wiring(); assert q.tl_store.led('530')['polarity']==-1

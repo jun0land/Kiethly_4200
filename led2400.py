@@ -25,22 +25,26 @@ from contextlib import contextmanager
 
 # 어떤 설정 파일로도 넘을 수 없는 상한 (두 LED의 정격이자 2400의 1 A 레인지).
 ABS_MAX_A = 1.0
-ABS_MAX_V = 5.0
+ABS_MAX_V = 10.0        # 사용자가 허용했을 때의 전압 상한 (LED가 빠졌을 때 21 V까지 오르지 않게 둔다)
 
 DEFAULT_LEDS = {
-    # polarity: 전류 부호, max_a: 제품 정격 Max Current (CW), compliance_v: 전압 제한
+    # polarity: 전류 부호, max_a: 제품 정격 Max Current (CW), compliance_v: 이 전압을 넘으려면 사용자에게 묻는다
     # 정격 출처: thorlabs.com/mounted-leds  M625L4 = 1000 mA, 2.5 V / M530L4 = 1000 mA, 3.6 V
     # 실제로 점등을 확인한 범위는 625: 100 mA, 530: 20 mA까지다.
     "625": {"polarity": +1, "max_a": 1.0, "compliance_v": 4.0},
     "530": {"polarity": -1, "max_a": 1.0, "compliance_v": 4.0},
 }
-OLD_MAX_A = {"625": 0.100, "530": 0.020}    # 예전 기본 상한 = 실제로 켜 본 최대 전류
+OLD_MAX_A = {"625": 0.100, "530": 0.020}    # 예전 기본 상한 (설정 파일 변환용)
 # 배선별 극성. shared: HI = 625, LO = 530 (지금 배선). single: LED를 하나씩 심선 = HI, 쉴드 = LO.
 WIRING = {"shared": {"625": +1, "530": -1}, "single": {"625": +1, "530": +1}}
 
 
 class LEDError(RuntimeError):
     pass
+
+
+class VoltageLimit(LEDError):
+    """설정 전류를 흘리려면 전압 제한을 넘어야 한다. over_ok에 넣으면 ABS_MAX_V까지 허용한다."""
 
 
 # ---------------------------------------------------------------- 교정·프리셋
@@ -76,9 +80,8 @@ class Store:
         except KeyError:
             raise LEDError("등록되지 않은 LED: %s" % name)
 
-    def set_calibration(self, name, points, unit, note="", **extra):
-        """points: [(전류 A, 파워미터 값), ...]  전류는 부호 없이 크기로 적는다.
-        extra: 계산에 쓰지 않고 함께 남길 원래 측정값 (표, 배경값 등)."""
+    def set_calibration(self, name, points, unit, note=""):
+        """points: [(전류 A, 파워미터 값), ...]  전류는 부호 없이 크기로 적는다."""
         self.led(name)
         pts = sorted((float(a), float(p)) for a, p in points)
         if len(pts) < 2:
@@ -91,7 +94,7 @@ class Store:
                                "값을 다시 확인하세요." % (a0 * 1e3, a1 * 1e3))
         self.data["calibration"][name] = {
             "unit": unit, "note": note, "points": [list(p) for p in pts],
-            "date": time.strftime("%Y-%m-%d %H:%M"), **extra}
+            "date": time.strftime("%Y-%m-%d %H:%M")}
         self.save()
 
     def current_for(self, name, power):
@@ -148,6 +151,7 @@ class LED2400:
         self.store = store or Store()
         self.active = None          # 켜져 있는 LED 이름
         self._amps = 0.0            # 지금 설정된 전류 크기
+        self.over_ok = set()        # compliance_v를 넘겨도 된다고 사용자가 허용한 LED
         self.last = None            # 켠 뒤 마지막으로 되읽은 (전압, 전류). 화면 표시용
         self._rm = None
         self._lock = threading.RLock()   # 측정 스레드와 화면 스레드가 함께 쓴다
@@ -232,6 +236,8 @@ class LED2400:
         volts = float(cfg["compliance_v"])
         if not 0 < volts <= ABS_MAX_V:
             raise LEDError("전압 제한은 %g V 이하여야 합니다." % ABS_MAX_V)
+        if name in self.over_ok:
+            volts = ABS_MAX_V
         # 전류를 담는 가장 작은 레인지를 쓴다. 1 A 레인지에 고정하면 수 mA가 부정확하다.
         rang = ":SOUR:CURR:RANG %g" % amps
         with self._lock:
@@ -261,10 +267,13 @@ class LED2400:
                 self._amps = amps
                 self._check()
                 v, i, tripped = self.read()
-                if tripped or not self.matches(i, amps):
-                    raise LEDError("전압 제한(%g V)에 걸려 설정 전류가 흐르지 않습니다 "
-                                   "(%.3f V, %.4f mA). 배선을 확인하세요."
-                                   % (volts, v, i * 1e3))
+                if tripped or abs(v) >= 0.98 * volts:
+                    raise VoltageLimit("%g mA를 흘리려면 %g V가 넘는 전압이 필요합니다 "
+                                       "(지금 %.3f V, %.4f mA)."
+                                       % (amps * 1e3, volts, abs(v), abs(i) * 1e3))
+                if not self.matches(i, amps):
+                    raise LEDError("설정한 전류가 흐르지 않습니다 (%.3f V, %.4f mA). "
+                                   "배선을 확인하세요." % (v, i * 1e3))
             except Exception:
                 self.off()
                 raise
