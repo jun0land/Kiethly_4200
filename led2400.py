@@ -274,10 +274,23 @@ class LED2400:
                 if not self.matches(i, amps):
                     raise LEDError("설정한 전류가 흐르지 않습니다 (%.3f V, %.4f mA). "
                                    "배선을 확인하세요." % (v, i * 1e3))
+                self._note_ok(name, amps, abs(v) <= float(cfg["compliance_v"]))
             except Exception:
                 self.off()
                 raise
         return v, i
+
+    def _note_ok(self, name, amps, ok):
+        """전압 제한 안에서 켜 본 최대 전류(mA)를 배선별로 적어 둔다. 자동 측정 전에 전압 질문이
+        필요한지 판단하는 데만 쓴다. 저장하지 못해도 측정에는 영향이 없다."""
+        box = self.store.data.setdefault("v_ok_mA", {}).setdefault(
+            self.store.data.get("wiring", "shared"), {})
+        if ok and amps * 1e3 > box.get(name, 0) * 1.0001:
+            box[name] = round(amps * 1e3, 4)
+            try:
+                self.store.save()
+            except OSError:
+                pass
 
     @staticmethod
     def matches(measured, amps):

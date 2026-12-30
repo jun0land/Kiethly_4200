@@ -10,6 +10,7 @@ station_presets.json
 bioled_presets.json
 bioled_settings.json
 led2400_config.json*
+it_sequences.json
 
 # 파이썬 캐시
 __pycache__/
