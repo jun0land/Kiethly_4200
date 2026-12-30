@@ -1115,6 +1115,7 @@ HELP_TEXT = """\
     명령을 장비로 보내지 않고 로그만 찍는다. 실제로 재려면 "실측 모드"여야
     한다. 연결한 뒤에 바꿨다면 장비를 해제했다가 다시 연결할 것.
   - "4200 / BioLED / 2400": 누르면 연결하고, 연결된 뒤 누르면 해제한다.
+    "모두 해제"는 광원을 끄고 세 장비의 연결을 한꺼번에 해제한다.
     ●(초록)이면 연결된 상태다. 4200 연결에 성공하면 로그에
         [4200] 연결 (DLL): ret=1, socket_err=0
         [4200] 응답: KI4200 V9.1-SP1
@@ -1507,7 +1508,9 @@ class App(tk.Tk):
         self.led_btn = ttk.Button(bar, text="○ BioLED 연결", command=self.toggle_led)
         self.tl_btn = self._register_busy_widget(
             ttk.Button(bar, text="○ 2400 연결", command=self.toggle_tl))
-        for b in (self.smu_btn, self.led_btn, self.tl_btn):
+        self.all_off_btn = self._register_busy_widget(
+            ttk.Button(bar, text="모두 해제", width=-1, command=self.disconnect_all))
+        for b in (self.smu_btn, self.led_btn, self.tl_btn, self.all_off_btn):
             b.pack(side="left", padx=2)
         # 실측/Dry-run 표시이자 전환 단추. 글자와 색은 _on_dry_run_change가 정한다.
         self.dry_banner = tk.Label(bar, padx=12, pady=5, cursor="hand2", font=("", 9, "bold"))
@@ -1925,8 +1928,6 @@ class App(tk.Tk):
         ttk.Button(row, text="LED 포트 배정", command=self.edit_led_channels).pack(side="left")
         self._register_busy_widget(ttk.Button(
             row, text="OD별 Range I 설정", command=self.edit_od_ranges)).pack(side="left", padx=6)
-        self._register_busy_widget(ttk.Button(
-            row, text="장비 연결 모두 해제", command=self.disconnect_all)).pack(side="left")
         row = self._row(parent, pady=(4, 0))
         self._entry(row, "광원 서서히 켜기", self.led_ramp_var, 6, "초 (0 = 바로 켜기, 최대 5)")
         self.tl_single_var = tk.BooleanVar(value=self.tl_store.data.get("wiring") == "single")
